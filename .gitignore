@@ -1,0 +1,40 @@
+# Virtual environments
+.venv/
+venv/
+
+# Model caches & weights
+models_cache/
+*.onnx
+*.pt
+*.pth
+*.safetensors
+*.ckpt
+*.bin
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.pytest_tmp/
+.mypy_cache/
+.ruff_cache/
+
+# Build & distribution
+dist/
+build/
+*.egg-info/
+
+# Secrets & local env
+.env
+.env.*
+*.key
+*.pem
+
+# Debug & outputs
+debug_outputs/
+outputs/
+
+# User acceptance fixtures (keep README only)
+tests/fixtures/user/*
+!tests/fixtures/user/README.md
