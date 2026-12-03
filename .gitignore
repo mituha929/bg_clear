@@ -39,3 +39,8 @@ outputs/
 # User acceptance fixtures (keep README only)
 tests/fixtures/user/*
 !tests/fixtures/user/README.md
+
+# Open-licensed diverse test fixtures (keep README and manifest only; do not commit external images)
+tests/fixtures/open_diverse/*
+!tests/fixtures/open_diverse/README.md
+!tests/fixtures/open_diverse/manifest.json
