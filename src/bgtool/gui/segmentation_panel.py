@@ -57,6 +57,7 @@ class SegmentationPanel(QWidget):
         self.mode_combo.addItem("快速", RemovalMode.FAST)
         self.mode_combo.addItem("動漫角色", RemovalMode.ANIME)
         self.mode_combo.addItem("高品質 (Matting)", RemovalMode.HIGH_QUALITY)
+        self.mode_combo.addItem("指定物件 (SAM 2)", RemovalMode.SPECIFIED_OBJECTS)
         self.mode_combo.addItem("純色手動", RemovalMode.SOLID_MANUAL)
         form.addRow("去背模式：", self.mode_combo)
 
@@ -66,6 +67,7 @@ class SegmentationPanel(QWidget):
         self.model_combo.addItem("birefnet-general-lite", "birefnet-general-lite")
         self.model_combo.addItem("isnet-anime", "isnet-anime")
         self.model_combo.addItem("u2net", "u2net")
+        self.model_combo.addItem("sam2.1-hiera-tiny", "sam2.1-hiera-tiny")
         form.addRow("指定模型：", self.model_combo)
 
         self.view_mode_combo = QComboBox(controls_group)

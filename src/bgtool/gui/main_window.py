@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import threading
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
@@ -32,20 +33,27 @@ from bgtool.core.contracts import (
     BackgroundAnalyzer,
     BgToolError,
     CropRect,
+    DevicePreference,
+    DiagnosticWarning,
     ExportService,
     ImageDocument,
     ImageIOService,
     JobCancelledError,
     JobRequest,
+    Mask,
     ModelNotAvailableError,
+    MultiObjectOutputMode,
+    ObjectInstance,
     OutputConfig,
     SegmentationResult,
     Segmenter,
     UnsupportedFormatError,
     UnsupportedFormatPolicy,
 )
+from bgtool.core.instances import DefaultInstanceService, detect_instance_overlaps
 from bgtool.gui.crop_panel import CropPanel
 from bgtool.gui.image_canvas import ImageCanvas, PreviewBackground
+from bgtool.gui.object_list_panel import ObjectListPanel
 from bgtool.gui.segmentation_panel import SegmentationPanel
 
 
@@ -66,7 +74,7 @@ class _SimpleCancellationToken:
     def raise_if_cancelled(self) -> None:
         """Raise JobCancelledError if cancellation has been requested."""
         if self._event.is_set():
-            raise JobCancelledError("Segmentation job was cancelled by user.")
+            raise JobCancelledError("Job was cancelled by user.")
 
 
 class _LoadWorker(QObject):
@@ -155,6 +163,78 @@ class _SegmentationWorker(QObject):
             self.finished.emit()
 
 
+class _PromptWorker(QObject):
+    """Background QObject worker running SAM 2 prompt prediction off the UI thread."""
+
+    succeeded = Signal(str, str, int, object, object)
+    failed = Signal(str, str, int, object, object)
+    cancelled = Signal(str, str, int, object)
+    finished = Signal()
+
+    def __init__(
+        self,
+        job_id: str,
+        document: ImageDocument,
+        point_coords: list[list[float]] | None,
+        point_labels: list[int] | None,
+        box: CropRect | None,
+        cancel_token: _SimpleCancellationToken,
+        predictor: Callable[..., ObjectInstance] | None,
+        registry: Any,
+    ) -> None:
+        super().__init__()
+        self._job_id = job_id
+        self._doc = document
+        self._point_coords = point_coords
+        self._point_labels = point_labels
+        self._box = box
+        self._cancel_token = cancel_token
+        self._predictor = predictor
+        self._registry = registry
+
+    @Slot()
+    def run(self) -> None:
+        doc_id = self._doc.document_id
+        doc_version = self._doc.version
+        try:
+            self._cancel_token.raise_if_cancelled()
+            if self._predictor is not None:
+                inst = self._predictor(
+                    self._doc,
+                    self._point_coords,
+                    self._point_labels,
+                    self._box,
+                    self._cancel_token,
+                )
+            else:
+                adapter = self._registry.acquire_exclusive(
+                    "sam2.1-hiera-tiny", device=DevicePreference.AUTO
+                )
+                inst = adapter.predict_prompt(
+                    self._doc,
+                    point_coords=self._point_coords,
+                    point_labels=self._point_labels,
+                    box=self._box,
+                    cancel_token=self._cancel_token,
+                )
+            self._cancel_token.raise_if_cancelled()
+        except JobCancelledError:
+            self.cancelled.emit(self._job_id, doc_id, doc_version, self._cancel_token)
+        except Exception as exc:
+            if self._cancel_token.is_cancelled():
+                self.cancelled.emit(self._job_id, doc_id, doc_version, self._cancel_token)
+            else:
+                self.failed.emit(
+                    self._job_id, doc_id, doc_version, self._cancel_token, exc
+                )
+        else:
+            self.succeeded.emit(
+                self._job_id, doc_id, doc_version, self._cancel_token, inst
+            )
+        finally:
+            self.finished.emit()
+
+
 def _resolve_symbol(module_candidates: tuple[str, ...], symbol_name: str) -> Any:
     """Lazily resolve a class/symbol across candidate module paths."""
     for mod_name in module_candidates:
@@ -170,13 +250,16 @@ def _resolve_symbol(module_candidates: tuple[str, ...], symbol_name: str) -> Any
 
 
 class MainWindow(QMainWindow):
-    """Primary desktop window integrating dual canvases, crop, and AI segmentation."""
+    """Primary desktop window integrating dual canvases, crop, AI segmentation, and multi-object tools."""
 
     document_loaded = Signal(object)
     load_failed = Signal(object)
     segmentation_finished = Signal(object)
     segmentation_failed = Signal(object)
     segmentation_cancelled = Signal()
+    prompt_finished = Signal(object)
+    prompt_failed = Signal(object)
+    prompt_cancelled = Signal()
 
     def __init__(
         self,
@@ -184,6 +267,7 @@ class MainWindow(QMainWindow):
         exporter: ExportService | None = None,
         analyzer: BackgroundAnalyzer | None = None,
         segmenter: Segmenter | None = None,
+        prompt_predictor: Callable[..., ObjectInstance] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -199,6 +283,8 @@ class MainWindow(QMainWindow):
         self._exporter: ExportService = exporter
         self._analyzer: BackgroundAnalyzer | None = analyzer
         self._segmenter: Segmenter | None = segmenter
+        self._prompt_predictor: Callable[..., ObjectInstance] | None = prompt_predictor
+        self._registry: Any = None
 
         self._document: ImageDocument | None = None
         self._document_version: int = 0
@@ -210,8 +296,21 @@ class MainWindow(QMainWindow):
         self._active_seg_token: _SimpleCancellationToken | None = None
         self._syncing_viewports: bool = False
 
+        # M5 Multi-object & prompt state
+        self._instances: tuple[ObjectInstance, ...] = ()
+        self._active_instance_id: str | None = None
+        self._instance_service = DefaultInstanceService()
+        self._filter_min_area: int = 0
+        self._sort_by: str = "area_desc"
+        self._prompt_points: list[tuple[int, int, int]] = []
+        self._prompt_box: CropRect | None = None
+        self._composed_mask: Mask | None = None
+        self._active_prompt_job_id: str | None = None
+        self._active_prompt_token: _SimpleCancellationToken | None = None
+        self._last_manifest_path: Path | None = None
+
         self.setWindowTitle("bgtool — 智慧圖片去背與精確裁切工具")
-        self.resize(1320, 840)
+        self.resize(1360, 860)
 
         self._build_canvas()
         self._build_toolbar()
@@ -276,7 +375,7 @@ class MainWindow(QMainWindow):
         toolbar.addAction(self.export_action)
 
     def _build_right_dock(self) -> None:
-        self.right_dock = QDockWidget("去背、裁切與圖片資訊", self)
+        self.right_dock = QDockWidget("去背、多物件、裁切與圖片資訊", self)
         self.right_dock.setFeatures(
             QDockWidget.DockWidgetFeature.DockWidgetMovable
             | QDockWidget.DockWidgetFeature.DockWidgetFloatable
@@ -290,8 +389,10 @@ class MainWindow(QMainWindow):
 
         self.side_tabs = QTabWidget(container)
         self.segmentation_panel = SegmentationPanel(self.side_tabs)
+        self.object_list_panel = ObjectListPanel(self.side_tabs)
         self.crop_panel = CropPanel(self.side_tabs)
         self.side_tabs.addTab(self.segmentation_panel, "智慧去背")
+        self.side_tabs.addTab(self.object_list_panel, "多物件管理")
         self.side_tabs.addTab(self.crop_panel, "精確裁切")
         layout.addWidget(self.side_tabs)
 
@@ -345,6 +446,8 @@ class MainWindow(QMainWindow):
         for canvas in (self.canvas, self.result_canvas):
             canvas.pixel_hovered.connect(self._on_pixel_hovered)
             canvas.hover_left.connect(self._on_hover_left)
+            canvas.prompt_point_clicked.connect(self._on_prompt_point_clicked)
+            canvas.prompt_box_drawn.connect(self._on_prompt_box_drawn)
 
         self.canvas.crop_rect_changed.connect(self._on_left_canvas_crop_changed)
         self.result_canvas.crop_rect_changed.connect(self._on_right_canvas_crop_changed)
@@ -363,6 +466,26 @@ class MainWindow(QMainWindow):
         self.segmentation_panel.cancel_requested.connect(self.cancel_segmentation)
         self.segmentation_panel.view_mode_changed.connect(self._apply_view_mode)
 
+        # Multi-object & prompt panel wiring
+        self.object_list_panel.active_instance_changed.connect(
+            self._on_active_instance_changed
+        )
+        self.object_list_panel.selection_changed.connect(self._on_selection_changed)
+        self.object_list_panel.filter_sort_changed.connect(self._on_filter_sort_changed)
+        self.object_list_panel.select_all_requested.connect(self._on_select_all)
+        self.object_list_panel.deselect_all_requested.connect(self._on_deselect_all)
+        self.object_list_panel.rename_requested.connect(self._on_rename_instance)
+        self.object_list_panel.merge_requested.connect(self._on_merge_instances)
+        self.object_list_panel.split_requested.connect(self._on_split_instance)
+        self.object_list_panel.delete_requested.connect(self._on_delete_instances)
+
+        self.object_list_panel.prompt_mode_changed.connect(self._on_prompt_mode_changed)
+        self.object_list_panel.prompt_submit_requested.connect(self.submit_prompt)
+        self.object_list_panel.prompt_clear_requested.connect(self.clear_prompts)
+        self.object_list_panel.output_options_changed.connect(
+            self._refresh_instances_and_preview
+        )
+
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
@@ -378,6 +501,18 @@ class MainWindow(QMainWindow):
     def segmentation_result(self) -> SegmentationResult | None:
         """Return the active SegmentationResult for the current document."""
         return self._segmentation_result
+
+    def instances(self) -> tuple[ObjectInstance, ...]:
+        """Return the current multi-object candidate list."""
+        return self._instances
+
+    def composed_mask(self) -> Mask | None:
+        """Return the currently composed multi-object preview Mask, if any."""
+        return self._composed_mask
+
+    def last_manifest_path(self) -> Path | None:
+        """Return the manifest.json path written by the last Mode C export, if any."""
+        return self._last_manifest_path
 
     def set_preview_background(
         self, background: PreviewBackground, custom_color: QColor | None = None
@@ -444,7 +579,6 @@ class MainWindow(QMainWindow):
             self.segmentation_failed.emit(exc)
             return None
 
-        # Cancel any prior in-flight segmentation job before starting a new one.
         if self._active_seg_token is not None:
             self._active_seg_token.cancel()
 
@@ -503,6 +637,89 @@ class MainWindow(QMainWindow):
         self.segmentation_panel.cancel_btn.setEnabled(False)
         self.cancel_seg_action.setEnabled(False)
 
+    def submit_prompt(self) -> str | None:
+        """Run non-blocking SAM 2 point/box prompt prediction to add an ObjectInstance."""
+        if self._document is None:
+            self.status_msg_label.setText("提示新增失敗：尚未載入圖片")
+            return None
+        if not self._prompt_points and self._prompt_box is None:
+            self.status_msg_label.setText("請先在畫布上點選正向/負向點或框選範圍")
+            return None
+
+        if self._prompt_predictor is None:
+            try:
+                self._ensure_prompt_registry()
+            except Exception as exc:
+                QMessageBox.warning(self, "SAM 2 初始化失敗", str(exc))
+                self.status_msg_label.setText(f"SAM 2 初始化失敗：{exc}")
+                self.prompt_failed.emit(exc)
+                return None
+
+        if self._active_prompt_token is not None:
+            self._active_prompt_token.cancel()
+
+        doc = self._document
+        job_id = str(uuid.uuid4())
+        token = _SimpleCancellationToken()
+        self._active_prompt_job_id = job_id
+        self._active_prompt_token = token
+
+        pts_coords = (
+            [[float(x), float(y)] for x, y, _ in self._prompt_points]
+            if self._prompt_points
+            else None
+        )
+        pts_labels = (
+            [int(lbl) for _, _, lbl in self._prompt_points]
+            if self._prompt_points
+            else None
+        )
+        box = self._prompt_box
+
+        self.object_list_panel.set_prompt_running(True)
+        self.status_msg_label.setText("提示物件推論中...")
+
+        thread = QThread(self)
+        worker = _PromptWorker(
+            job_id=job_id,
+            document=doc,
+            point_coords=pts_coords,
+            point_labels=pts_labels,
+            box=box,
+            cancel_token=token,
+            predictor=self._prompt_predictor,
+            registry=self._registry,
+        )
+        worker.moveToThread(thread)
+
+        pair = (thread, worker)
+        self._active_workers.append(pair)
+
+        thread.started.connect(worker.run)
+        worker.succeeded.connect(self._on_prompt_succeeded)
+        worker.failed.connect(self._on_prompt_failed)
+        worker.cancelled.connect(self._on_prompt_cancelled)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(lambda: self._cleanup_worker(pair))
+        thread.finished.connect(thread.deleteLater)
+
+        thread.start()
+        return job_id
+
+    def cancel_prompt(self) -> None:
+        """Request cooperative cancellation for the active prompt prediction job."""
+        if self._active_prompt_token is None:
+            return
+        self._active_prompt_token.cancel()
+        self.status_msg_label.setText("正在取消提示推論...")
+
+    def clear_prompts(self) -> None:
+        """Clear temporary point/box prompts on panel and canvases."""
+        self._prompt_points.clear()
+        self._prompt_box = None
+        self._sync_prompt_ui()
+
     def export_image(
         self,
         output_dir: Path | None = None,
@@ -531,20 +748,36 @@ class MainWindow(QMainWindow):
             target_dir = Path(output_dir)
 
         crop_rect = self.crop_panel.current_crop_rect()
-        mask = (
-            self._segmentation_result.composite_mask
-            if (include_mask and self._segmentation_result is not None)
-            else None
-        )
+        mode = self.object_list_panel.multi_object_mode()
         config = OutputConfig(
             output_dir=target_dir,
             crop_rect=crop_rect,
+            multi_object_mode=mode,
+            tight_crop_objects=self.object_list_panel.tight_crop_objects(),
+            crop_padding=self.object_list_panel.crop_padding(),
+            preserve_original_bg_on_remove=self.object_list_panel.preserve_original_bg_on_remove(),
             edge_decontamination=self.segmentation_panel.edge_decontamination(),
+            write_manifest=self.object_list_panel.write_manifest(),
         )
 
+        if self._instances:
+            mask = (
+                None
+                if mode == MultiObjectOutputMode.EXPORT_INDIVIDUAL
+                else self._composed_mask
+            )
+            instances = self._instances
+        else:
+            mask = (
+                self._segmentation_result.composite_mask
+                if (include_mask and self._segmentation_result is not None)
+                else None
+            )
+            instances = ()
+
         try:
-            output_paths, _manifest_path = self._exporter.export(
-                self._document, mask, config
+            output_paths, manifest_path = self._exporter.export(
+                self._document, mask, config, instances=instances
             )
         except BgToolError as exc:
             QMessageBox.warning(self, "匯出失敗", str(exc))
@@ -555,6 +788,7 @@ class MainWindow(QMainWindow):
             self.status_msg_label.setText(f"匯出失敗：{exc}")
             return None
 
+        self._last_manifest_path = manifest_path
         names = ", ".join(p.name for p in output_paths)
         self.status_msg_label.setText(f"已匯出：{names}")
         return output_paths
@@ -563,48 +797,68 @@ class MainWindow(QMainWindow):
     # Lazy Engine Initialization
     # ------------------------------------------------------------------
 
+    def _build_default_registry(self) -> Any:
+        from bgtool.models.cache_manager import ModelCacheManager
+        from bgtool.models.registry import ModelRegistry
+        from bgtool.models.rembg_adapter import (
+            REMBG_DOWNLOAD_SPECS,
+            RembgModelAdapter,
+        )
+
+        cache_manager = ModelCacheManager()
+        registry = ModelRegistry()
+        for model_id in REMBG_DOWNLOAD_SPECS:
+            registry.register_adapter(
+                RembgModelAdapter(
+                    model_id=model_id,
+                    cache_manager=cache_manager,
+                    allow_auto_download=True,
+                )
+            )
+
+        matting_cls = _resolve_symbol(
+            (
+                "bgtool.models",
+                "bgtool.models.birefnet_matting",
+                "bgtool.models.birefnet_matting_adapter",
+                "bgtool.models.matting_adapter",
+            ),
+            "BiRefNetMattingAdapter",
+        )
+        try:
+            matting_adapter = matting_cls(cache_manager=cache_manager)
+        except TypeError:
+            matting_adapter = matting_cls()
+        if hasattr(matting_adapter, "info"):
+            registry.register_adapter(matting_adapter)
+
+        sam2_cls = _resolve_symbol(
+            ("bgtool.models", "bgtool.models.sam2_adapter"),
+            "Sam2ModelAdapter",
+        )
+        try:
+            sam2_adapter = sam2_cls(cache_manager=cache_manager)
+        except TypeError:
+            sam2_adapter = sam2_cls()
+        if hasattr(sam2_adapter, "info"):
+            registry.register_adapter(sam2_adapter)
+
+        return registry
+
+    def _ensure_prompt_registry(self) -> Any:
+        if self._registry is None:
+            self._registry = self._build_default_registry()
+        return self._registry
+
     def _ensure_segmentation_engine(self) -> tuple[BackgroundAnalyzer, Segmenter]:
-        """Lazily instantiate default analyzer and hybrid segmenter on first run."""
+        """Lazily instantiate default analyzer, model registry, and hybrid segmenter."""
         if self._analyzer is None:
             from bgtool.core.analysis import LabBackgroundAnalyzer
 
             self._analyzer = LabBackgroundAnalyzer()
 
         if self._segmenter is None:
-            from bgtool.models.cache_manager import ModelCacheManager
-            from bgtool.models.registry import ModelRegistry
-            from bgtool.models.rembg_adapter import (
-                REMBG_DOWNLOAD_SPECS,
-                RembgModelAdapter,
-            )
-
-            cache_manager = ModelCacheManager()
-            registry = ModelRegistry()
-            for model_id in REMBG_DOWNLOAD_SPECS:
-                registry.register_adapter(
-                    RembgModelAdapter(
-                        model_id=model_id,
-                        cache_manager=cache_manager,
-                        allow_auto_download=True,
-                    )
-                )
-
-            matting_cls = _resolve_symbol(
-                (
-                    "bgtool.models",
-                    "bgtool.models.birefnet_matting",
-                    "bgtool.models.birefnet_matting_adapter",
-                    "bgtool.models.matting_adapter",
-                ),
-                "BiRefNetMattingAdapter",
-            )
-            try:
-                matting_adapter = matting_cls(cache_manager=cache_manager)
-            except TypeError:
-                matting_adapter = matting_cls()
-            if hasattr(matting_adapter, "info"):
-                registry.register_adapter(matting_adapter)
-
+            registry = self._ensure_prompt_registry()
             segmenter_cls = _resolve_symbol(
                 (
                     "bgtool.core",
@@ -631,9 +885,20 @@ class MainWindow(QMainWindow):
 
         if self._active_seg_token is not None:
             self._active_seg_token.cancel()
+        if self._active_prompt_token is not None:
+            self._active_prompt_token.cancel()
         self._active_seg_job_id = None
         self._active_seg_token = None
+        self._active_prompt_job_id = None
+        self._active_prompt_token = None
+
         self._segmentation_result = None
+        self._instances = ()
+        self._active_instance_id = None
+        self._composed_mask = None
+        self._last_manifest_path = None
+        self._prompt_points.clear()
+        self._prompt_box = None
 
         self._document = document
         self._document_version += 1
@@ -643,6 +908,9 @@ class MainWindow(QMainWindow):
         self.crop_panel.set_image_size(document.width, document.height)
         self.segmentation_panel.clear()
         self.segmentation_panel.set_running(False)
+        self.object_list_panel.set_instances(document, (), active_id=None)
+        self.object_list_panel.set_prompt_summary((), None)
+        self.object_list_panel.set_prompt_running(False)
 
         self.run_seg_action.setEnabled(True)
         self.cancel_seg_action.setEnabled(False)
@@ -703,12 +971,16 @@ class MainWindow(QMainWindow):
         self._active_seg_job_id = None
         self._active_seg_token = None
         self._segmentation_result = result
+        self._instances = detect_instance_overlaps(result.objects) if result.objects else ()
+        self._active_instance_id = (
+            self._instances[0].instance_id if self._instances else None
+        )
 
         self.segmentation_panel.set_running(False)
         self.run_seg_action.setEnabled(True)
         self.cancel_seg_action.setEnabled(False)
         self.segmentation_panel.set_result(result)
-        self._apply_view_mode(self.segmentation_panel.view_mode())
+        self._refresh_instances_and_preview()
 
         review_suffix = "（需人工複核）" if result.needs_review else ""
         self.status_msg_label.setText(
@@ -769,10 +1041,303 @@ class MainWindow(QMainWindow):
         self.status_msg_label.setText("去背已取消")
         self.segmentation_cancelled.emit()
 
+    @Slot(str, str, int, object, object)
+    def _on_prompt_succeeded(
+        self,
+        job_id: str,
+        doc_id: str,
+        doc_version: int,
+        token: _SimpleCancellationToken,
+        instance: ObjectInstance,
+    ) -> None:
+        if (
+            token.is_cancelled()
+            or job_id != self._active_prompt_job_id
+            or self._document is None
+            or self._document.document_id != doc_id
+            or self._document.version != doc_version
+        ):
+            return
+
+        self._active_prompt_job_id = None
+        self._active_prompt_token = None
+        self.object_list_panel.set_prompt_running(False)
+
+        existing_ids = {inst.instance_id for inst in self._instances}
+        new_inst = instance
+        if new_inst.instance_id in existing_ids or not new_inst.instance_id:
+            idx = 1
+            while f"obj_prompt_{idx:02d}" in existing_ids:
+                idx += 1
+            new_inst = dataclasses.replace(
+                new_inst,
+                instance_id=f"obj_prompt_{idx:02d}",
+                name=f"物件 {len(self._instances) + 1:02d}",
+            )
+
+        self._instances = self._instance_service.add_instance(self._instances, new_inst)
+        self._active_instance_id = new_inst.instance_id
+        self.clear_prompts()
+        self._refresh_instances_and_preview()
+
+        self.status_msg_label.setText(f"已新增提示物件：{new_inst.name}")
+        self.prompt_finished.emit(new_inst)
+
+    @Slot(str, str, int, object, object)
+    def _on_prompt_failed(
+        self,
+        job_id: str,
+        doc_id: str,
+        doc_version: int,
+        token: _SimpleCancellationToken,
+        exc: Exception,
+    ) -> None:
+        if (
+            token.is_cancelled()
+            or job_id != self._active_prompt_job_id
+            or self._document is None
+            or self._document.document_id != doc_id
+            or self._document.version != doc_version
+        ):
+            return
+
+        self._active_prompt_job_id = None
+        self._active_prompt_token = None
+        self.object_list_panel.set_prompt_running(False)
+        QMessageBox.warning(self, "提示推論失敗", str(exc))
+        self.status_msg_label.setText(f"提示推論失敗：{exc}")
+        self.prompt_failed.emit(exc)
+
+    @Slot(str, str, int, object)
+    def _on_prompt_cancelled(
+        self,
+        job_id: str,
+        doc_id: str,
+        doc_version: int,
+        token: _SimpleCancellationToken,
+    ) -> None:
+        del token
+        if (
+            job_id != self._active_prompt_job_id
+            or self._document is None
+            or self._document.document_id != doc_id
+            or self._document.version != doc_version
+        ):
+            return
+
+        self._active_prompt_job_id = None
+        self._active_prompt_token = None
+        self.object_list_panel.set_prompt_running(False)
+        self.status_msg_label.setText("提示推論已取消")
+        self.prompt_cancelled.emit()
+
+    # ------------------------------------------------------------------
+    # Multi-Object & Prompt Interaction Handlers
+    # ------------------------------------------------------------------
+
+    @Slot(int, int, int)
+    def _on_prompt_point_clicked(self, px: int, py: int, label: int) -> None:
+        self._prompt_points.append((px, py, label))
+        self._sync_prompt_ui()
+
+    @Slot(object)
+    def _on_prompt_box_drawn(self, rect: CropRect | None) -> None:
+        self._prompt_box = rect
+        self._sync_prompt_ui()
+
+    @Slot(str)
+    def _on_prompt_mode_changed(self, mode: str) -> None:
+        self.canvas.set_interaction_mode(mode)
+        self.result_canvas.set_interaction_mode(mode)
+
+    def _sync_prompt_ui(self) -> None:
+        self.canvas.set_prompt_markers(self._prompt_points, self._prompt_box)
+        self.result_canvas.set_prompt_markers(self._prompt_points, self._prompt_box)
+        self.object_list_panel.set_prompt_summary(self._prompt_points, self._prompt_box)
+
+    @Slot(str)
+    def _on_active_instance_changed(self, instance_id: str) -> None:
+        self._active_instance_id = instance_id
+        visible = self._instance_service.filter_and_sort(
+            self._instances,
+            min_area_px=self._filter_min_area,
+            sort_by=self._sort_by,
+        )
+        self.canvas.set_highlight_instances(visible, active_id=self._active_instance_id)
+        self.result_canvas.set_highlight_instances(
+            visible, active_id=self._active_instance_id
+        )
+
+    @Slot(tuple)
+    def _on_selection_changed(self, selected_visible_ids: tuple[str, ...]) -> None:
+        visible = self._instance_service.filter_and_sort(
+            self._instances,
+            min_area_px=self._filter_min_area,
+            sort_by=self._sort_by,
+        )
+        visible_ids = {inst.instance_id for inst in visible}
+        selected_visible_set = set(selected_visible_ids)
+        final_selected = [
+            inst.instance_id
+            for inst in self._instances
+            if (
+                inst.instance_id in selected_visible_set
+                if inst.instance_id in visible_ids
+                else inst.selected
+            )
+        ]
+        self._instances = self._instance_service.set_selection(
+            self._instances, final_selected
+        )
+        self._refresh_instances_and_preview()
+
+    @Slot(int, str)
+    def _on_filter_sort_changed(self, min_area: int, sort_by: str) -> None:
+        self._filter_min_area = max(0, int(min_area))
+        self._sort_by = sort_by
+        self._refresh_instances_and_preview()
+
+    @Slot()
+    def _on_select_all(self) -> None:
+        self._instances = self._instance_service.select_all(self._instances)
+        self._refresh_instances_and_preview()
+
+    @Slot()
+    def _on_deselect_all(self) -> None:
+        self._instances = self._instance_service.deselect_all(self._instances)
+        self._refresh_instances_and_preview()
+
+    @Slot(str, str)
+    def _on_rename_instance(self, instance_id: str, new_name: str) -> None:
+        try:
+            self._instances = self._instance_service.rename_instance(
+                self._instances, instance_id, new_name
+            )
+        except BgToolError as exc:
+            self.status_msg_label.setText(f"重新命名失敗：{exc}")
+            return
+        self._refresh_instances_and_preview()
+
+    @Slot()
+    def _on_merge_instances(self) -> None:
+        if self._document is None:
+            return
+        selected_ids = tuple(inst.instance_id for inst in self._instances if inst.selected)
+        try:
+            self._instances = self._instance_service.merge_instances(
+                self._document, self._instances, selected_ids
+            )
+        except BgToolError as exc:
+            self.status_msg_label.setText(f"合併失敗：{exc}")
+            return
+        self._active_instance_id = (
+            self._instances[0].instance_id if self._instances else None
+        )
+        self._refresh_instances_and_preview()
+
+    @Slot()
+    def _on_split_instance(self) -> None:
+        if self._document is None:
+            return
+        target_id = self._active_instance_id
+        if target_id is None:
+            target_id = next(
+                (inst.instance_id for inst in self._instances if inst.selected), None
+            )
+        if target_id is None:
+            self.status_msg_label.setText("請先選擇要拆分的物件")
+            return
+        try:
+            self._instances = self._instance_service.split_instance(
+                self._document, self._instances, target_id
+            )
+        except BgToolError as exc:
+            self.status_msg_label.setText(f"拆分失敗：{exc}")
+            return
+        if self._instances and not any(
+            inst.instance_id == self._active_instance_id for inst in self._instances
+        ):
+            self._active_instance_id = self._instances[0].instance_id
+        self._refresh_instances_and_preview()
+
+    @Slot()
+    def _on_delete_instances(self) -> None:
+        selected_ids = tuple(inst.instance_id for inst in self._instances if inst.selected)
+        if not selected_ids:
+            return
+        self._instances = self._instance_service.delete_instances(
+            self._instances, selected_ids
+        )
+        if not any(
+            inst.instance_id == self._active_instance_id for inst in self._instances
+        ):
+            self._active_instance_id = (
+                self._instances[0].instance_id if self._instances else None
+            )
+        self._refresh_instances_and_preview()
+
+    def _refresh_instances_and_preview(self) -> None:
+        visible = self._instance_service.filter_and_sort(
+            self._instances,
+            min_area_px=self._filter_min_area,
+            sort_by=self._sort_by,
+        )
+        if self._active_instance_id is not None and not any(
+            inst.instance_id == self._active_instance_id for inst in visible
+        ):
+            self._active_instance_id = visible[0].instance_id if visible else None
+
+        self.object_list_panel.set_instances(
+            self._document, visible, active_id=self._active_instance_id
+        )
+        self.canvas.set_highlight_instances(visible, active_id=self._active_instance_id)
+        self.result_canvas.set_highlight_instances(
+            visible, active_id=self._active_instance_id
+        )
+
+        overlap_warnings: tuple[DiagnosticWarning, ...] = ()
+        if self._document is not None and self._instances:
+            selected_ids = tuple(
+                inst.instance_id for inst in self._instances if inst.selected
+            )
+            composed, overlap_warnings = (
+                self._instance_service.compose_mask_with_warnings(
+                    document=self._document,
+                    instances=self._instances,
+                    mode=self.object_list_panel.multi_object_mode(),
+                    selected_ids=selected_ids,
+                    preserve_original_bg=self.object_list_panel.preserve_original_bg_on_remove(),
+                )
+            )
+            self._composed_mask = composed
+        else:
+            self._composed_mask = None
+
+        self._apply_view_mode(self.segmentation_panel.view_mode())
+
+        if overlap_warnings:
+            msgs = "; ".join(w.message for w in overlap_warnings)
+            self.status_msg_label.setText(f"⚠ 重疊保護提示：{msgs}")
+            self.segmentation_panel.review_banner.setStyleSheet(
+                "background-color: #fff3e0; border: 1.5px solid #ef6c00; "
+                "color: #e65100; padding: 6px; border-radius: 4px; font-weight: bold;"
+            )
+            self.segmentation_panel.review_banner.setText(f"⚠ {msgs}")
+            self.segmentation_panel.review_banner.setVisible(True)
+        elif self._segmentation_result is not None:
+            self.segmentation_panel.set_result(self._segmentation_result)
+        else:
+            self.segmentation_panel.review_banner.clear()
+            self.segmentation_panel.review_banner.setVisible(False)
+
     @Slot(str)
     def _apply_view_mode(self, view_mode: str) -> None:
         result = self._segmentation_result
-        mask = result.composite_mask if result is not None else None
+        mask = (
+            self._composed_mask
+            if self._composed_mask is not None
+            else (result.composite_mask if result is not None else None)
+        )
 
         if view_mode == "side_by_side":
             self.canvas.setVisible(True)
@@ -908,6 +1473,8 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._active_seg_token is not None:
             self._active_seg_token.cancel()
+        if self._active_prompt_token is not None:
+            self._active_prompt_token.cancel()
         for thread, _worker in list(self._active_workers):
             thread.quit()
             thread.wait(3000)

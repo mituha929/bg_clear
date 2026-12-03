@@ -20,12 +20,15 @@ from bgtool.core.contracts import (
     JobRequest,
     Mask,
     MattingRefiner,
+    ModelNotAvailableError,
+    MultiObjectOutputMode,
     ObjectInstance,
     RemovalMode,
     SegmentationResult,
     Segmenter,
     WarningLevel,
 )
+from bgtool.core.instances import DefaultInstanceService, detect_instance_overlaps
 from bgtool.core.matting import LocalEdgeMattingRefiner, compute_local_edge_band
 from bgtool.core.segmentation import TraditionalSolidSegmenter
 from bgtool.models.registry import ModelRegistry
@@ -186,6 +189,7 @@ class SmartHybridSegmenter:
         models_used: list[str] = []
         model_revisions: dict[str, str] = {}
         needs_review = False
+        explicit_instances: tuple[ObjectInstance, ...] | None = None
 
         if mode == RemovalMode.FAST:
             if analysis.background_type in (
@@ -347,6 +351,97 @@ class SmartHybridSegmenter:
 
             final_alpha = fused
 
+        elif mode == RemovalMode.SPECIFIED_OBJECTS:
+            target_id = request.model_id or "sam2.1-hiera-tiny"
+            params = request.parameters or {}
+            if self._registry.has_adapter(target_id):
+                adapter = self._registry.acquire_exclusive(target_id, device=device)
+                models_used.append(target_id)
+                model_revisions[target_id] = adapter.info().revision
+
+                has_prompt = (
+                    params.get("point_coords") is not None
+                    or params.get("box") is not None
+                )
+                if has_prompt and hasattr(adapter, "predict_prompt"):
+                    inst = adapter.predict_prompt(
+                        document,
+                        point_coords=params.get("point_coords"),
+                        point_labels=params.get("point_labels"),
+                        box=params.get("box"),
+                        multimask_output=params.get("multimask_output"),
+                        cancel_token=cancel_token,
+                    )
+                    explicit_instances = (inst,)
+                elif hasattr(adapter, "generate_candidates"):
+                    cand_kwargs = {
+                        k: params[k]
+                        for k in (
+                            "points_per_side",
+                            "pred_iou_thresh",
+                            "stability_score_thresh",
+                            "max_candidates",
+                        )
+                        if k in params and params[k] is not None
+                    }
+                    explicit_instances = adapter.generate_candidates(
+                        document, **cand_kwargs, cancel_token=cancel_token
+                    )
+                else:
+                    ai_mask = adapter.predict_mask(
+                        document, cancel_token=cancel_token, **params
+                    )
+                    explicit_instances = _extract_object_instances(
+                        ai_mask.data, source_model=target_id
+                    )
+            elif analysis.background_type in (
+                BackgroundType.SOLID,
+                BackgroundType.NEAR_SOLID,
+            ):
+                trad_res = self._traditional.segment(
+                    document, analysis, request, cancel_token=cancel_token
+                )
+                models_used.extend(trad_res.models_used)
+                warnings.extend(trad_res.warnings)
+                debug_masks.update(trad_res.debug_masks)
+                explicit_instances = trad_res.objects
+            else:
+                raise ModelNotAvailableError(
+                    f"Model '{target_id}' is not registered for SPECIFIED_OBJECTS mode."
+                )
+
+            explicit_instances = detect_instance_overlaps(explicit_instances)
+            overlapping_ids = [
+                inst.instance_id
+                for inst in explicit_instances
+                if inst.overlap_warnings
+            ]
+            if overlapping_ids:
+                warnings.append(
+                    DiagnosticWarning(
+                        code="INSTANCE_OVERLAP",
+                        level=WarningLevel.WARNING,
+                        message=(
+                            f"Detected overlap across {len(overlapping_ids)} object candidate(s); "
+                            "review candidate selection before export."
+                        ),
+                        details={"overlapping_instance_ids": overlapping_ids},
+                    )
+                )
+                needs_review = True
+
+            selected_ids = tuple(inst.instance_id for inst in explicit_instances)
+            final_alpha = (
+                DefaultInstanceService()
+                .compose_mask(
+                    document,
+                    explicit_instances,
+                    MultiObjectOutputMode.KEEP_ALL,
+                    selected_ids=selected_ids,
+                )
+                .data
+            )
+
         else:
             # SMART_AUTO on non-solid (COMPLEX, GRADIENT_OR_MULTICOLOR, UNCERTAIN, EXISTING_TRANSPARENCY)
             # or fallback for other modes when routed here.
@@ -364,7 +459,11 @@ class SmartHybridSegmenter:
             np.uint8, copy=False
         )
         source_label = "+".join(models_used) if models_used else "hybrid"
-        instances = _extract_object_instances(final_alpha, source_model=source_label)
+        instances = (
+            explicit_instances
+            if explicit_instances is not None
+            else _extract_object_instances(final_alpha, source_model=source_label)
+        )
 
         elapsed = time.perf_counter() - t0
         return SegmentationResult(

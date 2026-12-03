@@ -23,7 +23,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
-from bgtool.core.contracts import CropRect, ImageDocument, Mask
+from bgtool.core.contracts import CropRect, ImageDocument, Mask, ObjectInstance
 
 
 class PreviewBackground(str, Enum):
@@ -209,9 +209,12 @@ class ImageCanvas(QWidget):
     crop_rect_changed = Signal(object)
     zoom_changed = Signal(float)
     viewport_changed = Signal()
+    prompt_point_clicked = Signal(int, int, int)
+    prompt_box_drawn = Signal(object)
 
     _MIN_ZOOM = 0.05
     _MAX_ZOOM = 40.0
+    _VALID_INTERACTION_MODES = ("crop", "prompt_pos", "prompt_neg", "prompt_box")
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -235,12 +238,19 @@ class ImageCanvas(QWidget):
 
         self._crop_rect: CropRect | None = None
         self._crop_mode_enabled = False
+        self._interaction_mode = "crop"
+
+        self._prompt_points: tuple[tuple[int, int, int], ...] = ()
+        self._prompt_box: CropRect | None = None
+        self._highlight_instances: tuple[ObjectInstance, ...] = ()
+        self._active_instance_id: str | None = None
 
         self._space_pressed = False
         self._is_panning = False
         self._pan_last_pos = QPointF()
 
         self._is_dragging_crop = False
+        self._is_dragging_prompt_box = False
         self._drag_start_pos = QPointF()
         self._drag_current_pos = QPointF()
 
@@ -264,7 +274,12 @@ class ImageCanvas(QWidget):
         self._result_mask = None
         self._overlay_image = None
         self._crop_rect = None
+        self._prompt_points = ()
+        self._prompt_box = None
+        self._highlight_instances = ()
+        self._active_instance_id = None
         self._is_dragging_crop = False
+        self._is_dragging_prompt_box = False
         self._is_panning = False
 
         if document is None:
@@ -393,6 +408,42 @@ class ImageCanvas(QWidget):
         """Return the active crop rectangle, if any."""
         return self._crop_rect
 
+    def set_interaction_mode(self, mode: str) -> None:
+        """Set left-mouse interaction mode: 'crop', 'prompt_pos', 'prompt_neg', 'prompt_box'."""
+        if mode not in self._VALID_INTERACTION_MODES:
+            raise ValueError(
+                f"Unsupported interaction mode {mode!r}; expected one of {self._VALID_INTERACTION_MODES}."
+            )
+        self._interaction_mode = mode
+        self._is_dragging_crop = False
+        self._is_dragging_prompt_box = False
+        self._update_cursor()
+        self.update()
+
+    def interaction_mode(self) -> str:
+        """Return the active left-mouse interaction mode."""
+        return self._interaction_mode
+
+    def set_prompt_markers(
+        self,
+        points: list[tuple[int, int, int]] | tuple[tuple[int, int, int], ...],
+        box: CropRect | None,
+    ) -> None:
+        """Set display-only prompt points ((x, y, label), ...) and optional prompt box."""
+        self._prompt_points = tuple((int(px), int(py), int(lbl)) for px, py, lbl in points)
+        self._prompt_box = box
+        self.update()
+
+    def set_highlight_instances(
+        self,
+        instances: tuple[ObjectInstance, ...],
+        active_id: str | None = None,
+    ) -> None:
+        """Set display-only multi-object bounding boxes and highlight active instance."""
+        self._highlight_instances = tuple(instances)
+        self._active_instance_id = active_id
+        self.update()
+
     def zoom_to_fit(self) -> None:
         """Reset pan and zoom so the image fits centered in the viewport."""
         self._sync_mapper_viewport()
@@ -478,6 +529,23 @@ class ImageCanvas(QWidget):
             return
 
         if event.button() == Qt.MouseButton.LeftButton and self._document is not None:
+            if self._interaction_mode in ("prompt_pos", "prompt_neg"):
+                coords = self._mapper.widget_to_pixel_clamped(pos.x(), pos.y())
+                if coords is not None:
+                    px, py = coords
+                    label = 1 if self._interaction_mode == "prompt_pos" else 0
+                    self.prompt_point_clicked.emit(px, py, label)
+                event.accept()
+                return
+
+            if self._interaction_mode == "prompt_box":
+                self._is_dragging_prompt_box = True
+                self._drag_start_pos = pos
+                self._drag_current_pos = pos
+                self.update()
+                event.accept()
+                return
+
             self._is_dragging_crop = True
             self._drag_start_pos = pos
             self._drag_current_pos = pos
@@ -505,7 +573,10 @@ class ImageCanvas(QWidget):
             event.accept()
             return
 
-        if self._is_dragging_crop and self._document is not None:
+        if self._is_dragging_prompt_box and self._document is not None:
+            self._drag_current_pos = pos
+            self.update()
+        elif self._is_dragging_crop and self._document is not None:
             self._drag_current_pos = pos
             rect = self._mapper.drag_to_crop_rect(
                 self._drag_start_pos.x(),
@@ -531,6 +602,20 @@ class ImageCanvas(QWidget):
         ):
             self._is_panning = False
             self._update_cursor()
+            event.accept()
+            return
+
+        if self._is_dragging_prompt_box and event.button() == Qt.MouseButton.LeftButton:
+            self._is_dragging_prompt_box = False
+            rect = self._mapper.drag_to_crop_rect(
+                self._drag_start_pos.x(),
+                self._drag_start_pos.y(),
+                pos.x(),
+                pos.y(),
+            )
+            if rect is not None:
+                self.prompt_box_drawn.emit(rect)
+            self.update()
             event.accept()
             return
 
@@ -588,8 +673,14 @@ class ImageCanvas(QWidget):
         painter.setPen(QPen(QColor(100, 100, 100), 1.0))
         painter.drawRect(img_qrect)
 
+        if self._highlight_instances:
+            self._paint_instance_highlights(painter)
+
         if self._crop_rect is not None:
             self._paint_crop_overlay(painter, img_qrect, self._crop_rect)
+
+        if self._prompt_points or self._prompt_box is not None or self._is_dragging_prompt_box:
+            self._paint_prompt_markers(painter)
 
         painter.end()
 
@@ -703,4 +794,66 @@ class ImageCanvas(QWidget):
                     handle_r * 2.0,
                 )
             )
+        painter.restore()
+
+    def _paint_instance_highlights(self, painter: QPainter) -> None:
+        painter.save()
+        for inst in self._highlight_instances:
+            is_active = inst.instance_id == self._active_instance_id
+            if not inst.selected and not is_active:
+                continue
+
+            bx, by, bw, bh = self._mapper.crop_rect_to_widget_rect(inst.bbox)
+            box_rect = QRectF(bx, by, bw, bh)
+
+            if is_active:
+                border_color = QColor(255, 193, 7)
+                fill_color = QColor(255, 193, 7, 36)
+                pen_w = 2.5
+            else:
+                border_color = QColor(0, 200, 150)
+                fill_color = QColor(0, 200, 150, 24)
+                pen_w = 1.5
+
+            painter.setBrush(fill_color)
+            painter.setPen(QPen(border_color, pen_w))
+            painter.drawRect(box_rect)
+
+            tag_rect = QRectF(bx, max(0.0, by - 18.0), max(56.0, len(inst.name) * 11.0 + 10.0), 18.0)
+            painter.fillRect(tag_rect, QColor(20, 20, 20, 190))
+            painter.setPen(border_color)
+            painter.drawText(tag_rect.adjusted(4.0, 0.0, -4.0, 0.0), Qt.AlignmentFlag.AlignVCenter, inst.name)
+        painter.restore()
+
+    def _paint_prompt_markers(self, painter: QPainter) -> None:
+        painter.save()
+
+        if self._prompt_box is not None:
+            bx, by, bw, bh = self._mapper.crop_rect_to_widget_rect(self._prompt_box)
+            painter.setBrush(QColor(0, 229, 255, 25))
+            painter.setPen(QPen(QColor(0, 229, 255), 2.0, Qt.PenStyle.DashLine))
+            painter.drawRect(QRectF(bx, by, bw, bh))
+
+        if self._is_dragging_prompt_box:
+            drag_rect = QRectF(self._drag_start_pos, self._drag_current_pos).normalized()
+            painter.setBrush(QColor(0, 229, 255, 25))
+            painter.setPen(QPen(QColor(0, 229, 255), 2.0, Qt.PenStyle.DashLine))
+            painter.drawRect(drag_rect)
+
+        left, top, _, _ = self._mapper.image_rect()
+        scale = self._mapper.effective_scale()
+        radius = 6.0
+        for px, py, label in self._prompt_points:
+            wx = left + (float(px) + 0.5) * scale
+            wy = top + (float(py) + 0.5) * scale
+            color = QColor(0, 230, 64) if label == 1 else QColor(255, 45, 45)
+            painter.setBrush(color)
+            painter.setPen(QPen(QColor(255, 255, 255), 1.5))
+            painter.drawEllipse(QPointF(wx, wy), radius, radius)
+
+            painter.setPen(QPen(QColor(255, 255, 255), 1.5))
+            painter.drawLine(QPointF(wx - 3.0, wy), QPointF(wx + 3.0, wy))
+            if label == 1:
+                painter.drawLine(QPointF(wx, wy - 3.0), QPointF(wx, wy + 3.0))
+
         painter.restore()

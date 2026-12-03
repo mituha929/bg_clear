@@ -9,6 +9,11 @@ from bgtool.core.hybrid_segmenter import (
     SmartHybridSegmenter,
     compute_mask_agreement,
 )
+from bgtool.core.instances import (
+    DefaultInstanceService,
+    compute_bbox_from_alpha,
+    detect_instance_overlaps,
+)
 from bgtool.core.matting import (
     LocalEdgeMattingRefiner,
     compute_local_edge_band,
@@ -17,13 +22,16 @@ from bgtool.core.matting import (
 from bgtool.core.segmentation import TraditionalSolidSegmenter
 
 __all__ = [
+    "DefaultInstanceService",
     "LabBackgroundAnalyzer",
     "LocalEdgeMattingRefiner",
     "SmartHybridSegmenter",
     "TraditionalSolidSegmenter",
+    "compute_bbox_from_alpha",
     "compute_delta_e76",
     "compute_local_edge_band",
     "compute_mask_agreement",
     "decontaminate_semi_transparent_edges",
+    "detect_instance_overlaps",
     "rgb_to_cie_lab",
 ]
