@@ -1,6 +1,6 @@
 # 測試與驗收計畫（Test Plan, T01–T32 & Gate A/B/C）
 
-- 版本：v1.7（M8 更新：完成 T28 Gemini 預設關閉與同意防護欄、Grounding DINO 本地離線文字→框→SAM 2.1 與選用 P2 GUI 驗收）
+- 版本：v1.8（M9 最終交付更新：完成 T01–T32 完整追蹤總表、231/231 全回歸、ONNX Arena 優化與三輪／22 張實圖穩定性實測；誠實標記 Gate C 為 BLOCKED）
 - 日期：2026-12-03
 
 ---
@@ -62,4 +62,43 @@
 | **M6** | T21 | **PASS**（全套 189/189 通過；純 CPU Alpha 筆刷、高解析 11.32 ms/筆、非破壞式 Undo/Redo 與重跑保留確認完成） |
 | **M7** | T17, T24, T25, T27, T29, T31, T32 | **PASS**（全套 202/202 通過；逐張循序批次、混合異常隔離與重試、固定裁切對齊、合作式取消、`NEEDS_REVIEW` 複核載入、離線 AI 峰值 RSS `7.34 GB` `< 10 GB`） |
 | **M8** | T28（及選用 P2 功能測試） | **PASS**（全套 220/220 通過；`Grounding DINO → SAM 2.1` 離線 CPU 組合峰值 `2.36 GB` `< 10 GB`、`T28` 預設關閉／同意確認／金鑰遮罩防護欄驗證完成） |
-| **M9** | T01–T32 全回歸 | 待執行 |
+| **M9** | T01–T32 全回歸 | **PASS（量化 GT Gate C 維持 BLOCKED）**（全套 `231/231` 通過、`pip check` `0` 衝突、`verify_clean_startup.py` 通過；三輪跨模式切換最高組合 RSS `4.488 GB`、22 張連續批次峰值 RSS `0.599 GB`，均嚴格 `< 10 GB`） |
+
+---
+
+## 4. T01–T32 驗收追蹤對照表（Traceability Matrix）
+
+| 編號 | 測試場景摘要 | 對應實測／測試檔案 | 狀態 |
+|---|---|---|---|
+| **T01** | 讀取 PNG、WebP、JPEG、BMP、靜態 TIFF | `tests/unit/test_io_loader.py`、`tests/integration/test_user_fixtures_m1.py` | **PASS** |
+| **T02** | 純色背景、單一前景（Gate A 合成 IoU ≥ 0.99） | `tests/unit/test_core_traditional_seg.py`（IoU `0.9921–0.9950`） | **PASS** |
+| **T03** | 背景微小色差、漸層分類與不誤刪前景 | `tests/unit/test_core_analysis.py`、`test_core_traditional_seg.py` | **PASS** |
+| **T04** | 白衣／眼白與白背景內部同色保護 | `tests/unit/test_core_traditional_seg.py`、`test_core_fusion.py`、`tests/integration/test_user_fixtures_m2.py` | **PASS** |
+| **T05** | 前景接觸四邊／四角（胸上立繪底邊保留） | `tests/unit/test_core_traditional_seg.py`、`tests/integration/test_user_fixtures_m2.py`（底邊保留率 `0.9996–0.9999`） | **PASS** |
+| **T06** | 封閉孔洞／臂間與腿間空隙一致移除 | `tests/unit/test_core_traditional_seg.py`、`test_core_fusion.py`、`scripts/generate_m4_visual_review.py` | **PASS** |
+| **T07** | 多個分離物件含小物件保留 | `tests/unit/test_core_instances.py`、`tests/integration/test_models_sam2_m5.py`（`open_multi_separated_jars.jpg` 產生 10 候選） | **PASS** |
+| **T08** | 相接／重疊多物件與點／框修正 | `tests/unit/test_core_instances.py`、`test_models_sam2_m5.py`、`tests/gui/test_multi_object_ui.py` | **PASS** |
+| **T09** | 選取多物件（模式 A/B Alpha 最大值合併） | `tests/unit/test_core_instances.py`、`test_io_multi_object.py` | **PASS** |
+| **T10** | 個別獨立輸出（模式 C + manifest 無位移還原） | `tests/unit/test_io_multi_object.py`、`scripts/generate_m5_visual_review.py` | **PASS** |
+| **T11** | 指定物件移除（模式 D 重疊保護與原背景選項） | `tests/unit/test_core_instances.py`、`test_io_multi_object.py`、`tests/gui/test_multi_object_ui.py` | **PASS** |
+| **T12** | 原有透明／半透明像素不超上限 | `tests/unit/test_io_exporter.py`、`test_core_fusion.py`、`tests/integration/test_open_diverse_m3.py`、`test_models_sam2_m5.py` | **PASS** |
+| **T13** | 未裁切去背寬高與位置不變 | `tests/unit/test_io_exporter.py`、`tests/integration/test_user_fixtures_m1.py` | **PASS** |
+| **T14** | 整數精確裁切及 1×1 邊界逐像素一致 | `tests/unit/test_io_exporter.py`、`tests/gui/test_crop_canvas.py`、`tests/gui/test_main_window.py` | **PASS** |
+| **T15** | 負數、非整數、零、超界裁切阻止匯出 | `tests/unit/test_contracts.py`、`test_io_exporter.py`、`tests/gui/test_crop_canvas.py`、`test_main_window.py` | **PASS** |
+| **T16** | 縮放、平移、HiDPI、反向拖曳座標映射 | `tests/gui/test_crop_canvas.py` | **PASS** |
+| **T17** | 同一裁切套用角色差分（`YC-F01..F05`）與超界單張失敗 | `tests/integration/test_user_fixtures_m1.py`、`tests/integration/test_batch_m7.py`、`tests/gui/test_batch_ui.py` | **PASS** |
+| **T18** | 原始 RGB（含 Alpha=0）與原檔 SHA-256 逐像素一致 | `tests/unit/test_io_loader.py`、`test_io_exporter.py`、`tests/integration/test_user_fixtures_m1.py`、`test_user_fixtures_m2.py` | **PASS** |
+| **T19** | PNG 8-bit RGBA、zlib level 0、重新讀取驗證 | `tests/unit/test_io_exporter.py`、`tests/integration/test_user_fixtures_m1.py` | **PASS** |
+| **T20** | 同名防覆蓋、暫存寫入驗證與失敗清理 | `tests/unit/test_io_exporter.py`、`tests/unit/test_io_multi_object.py` | **PASS** |
+| **T21** | 手動筆刷恢復／擦除、Undo/Redo 與重跑保留確認 | `tests/unit/test_core_brush.py`、`test_services_edit_history.py`、`tests/gui/test_manual_brush_ui.py`、`scripts/generate_m6_visual_review.py` | **PASS** |
+| **T22** | 模型不存在／下載失敗／SHA-256 錯誤提示 | `tests/unit/test_models_registry.py`、`test_models_grounding_dino.py` | **PASS** |
+| **T23** | 已下載模型離線 CPU 推論（`rembg` / `Matting` / `SAM 2` / `Grounding DINO`） | `tests/integration/test_models_rembg_m3.py`、`test_models_matting_m4.py`、`test_models_sam2_m5.py`、`test_models_p2_m8.py` | **PASS** |
+| **T24** | 批次混合損壞檔案隔離與失敗重試 | `tests/unit/test_services_batch.py`、`tests/integration/test_batch_m7.py`、`tests/gui/test_batch_ui.py` | **PASS** |
+| **T25** | GUI 合作式取消與快速切換文件版本鎖定 | `tests/gui/test_main_window.py`、`test_segmentation_ui.py`、`test_multi_object_ui.py`、`test_batch_ui.py`、`test_optional_p2_ui.py` | **PASS** |
+| **T26** | 全背景、全前景、全透明、極小尺寸圖防護 | `tests/unit/test_core_analysis.py`、`test_core_traditional_seg.py` | **PASS** |
+| **T27** | 磁碟空間不足、權限錯誤與超大尺寸拒絕 | `tests/unit/test_io_loader.py`、`test_io_exporter.py`、`test_services_batch.py` | **PASS** |
+| **T28** | Gemini 預設關閉、未同意／無金鑰阻擋與金鑰遮罩 | `tests/unit/test_gemini_guardrails.py`、`tests/gui/test_optional_p2_ui.py` | **PASS** |
+| **T29** | Unicode／中文／空白／長路徑與同名不同來源 | `tests/unit/test_io_loader.py`、`test_io_exporter.py`、`test_services_batch.py` | **PASS** |
+| **T30** | 模型融合差異過大低信心複核與差異標示 | `tests/unit/test_core_fusion.py`、`tests/gui/test_segmentation_ui.py` | **PASS** |
+| **T31** | 多頁 TIFF、動態 WebP、GIF、16-bit、CMYK 與 ICC／EXIF 策略 | `tests/unit/test_io_loader.py`、`test_io_exporter.py`、`test_services_batch.py`、`test_batch_m7.py` | **PASS** |
+| **T32** | 實機多輪切換／批次資源回收、統一快取與未審查程式拒絕 | `tests/integration/test_models_rembg_m3.py`、`test_models_matting_m4.py`、`test_models_sam2_m5.py`、`test_models_p2_m8.py`、`scripts/run_m9_stability_benchmark.py` | **PASS** |

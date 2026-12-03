@@ -242,6 +242,10 @@ class RembgModelAdapter:
             providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
 
         sess_opts = ort.SessionOptions()
+        sess_opts.enable_cpu_mem_arena = False
+        sess_opts.enable_mem_pattern = False
+        sess_opts.intra_op_num_threads = min(8, max(1, os.cpu_count() or 4))
+        sess_opts.inter_op_num_threads = 1
         session_cls = rembg_sessions[self._model_id]
         self._session = session_cls(
             model_name=self._model_id,
