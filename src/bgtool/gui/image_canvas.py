@@ -23,7 +23,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
-from bgtool.core.contracts import CropRect, ImageDocument
+from bgtool.core.contracts import CropRect, ImageDocument, Mask
 
 
 class PreviewBackground(str, Enum):
@@ -208,6 +208,7 @@ class ImageCanvas(QWidget):
     hover_left = Signal()
     crop_rect_changed = Signal(object)
     zoom_changed = Signal(float)
+    viewport_changed = Signal()
 
     _MIN_ZOOM = 0.05
     _MAX_ZOOM = 40.0
@@ -220,6 +221,8 @@ class ImageCanvas(QWidget):
 
         self._document: ImageDocument | None = None
         self._display_image: QImage | None = None
+        self._result_mask: Mask | None = None
+        self._overlay_image: QImage | None = None
         self._mapper = CoordinateMapper(
             viewport_width=float(self.width()),
             viewport_height=float(self.height()),
@@ -258,6 +261,8 @@ class ImageCanvas(QWidget):
     def set_document(self, document: ImageDocument | None) -> None:
         """Load an ImageDocument into the display-only QImage buffer and reset view."""
         self._document = document
+        self._result_mask = None
+        self._overlay_image = None
         self._crop_rect = None
         self._is_dragging_crop = False
         self._is_panning = False
@@ -267,21 +272,89 @@ class ImageCanvas(QWidget):
             self._mapper.image_width = 0
             self._mapper.image_height = 0
         else:
-            # Display buffer only: NEVER used for export.
-            rgba = np.ascontiguousarray(document.rgba)
-            qimg = QImage(
-                rgba.data,
-                document.width,
-                document.height,
-                document.width * 4,
-                QImage.Format.Format_RGBA8888,
-            ).copy()
-            self._display_image = qimg
             self._mapper.image_width = document.width
             self._mapper.image_height = document.height
+            self._rebuild_display_image()
 
         self._sync_mapper_viewport()
         self.zoom_to_fit()
+
+    def set_result_mask(self, mask: Mask | None) -> None:
+        """Apply a display-only segmentation alpha mask without touching source pixels.
+
+        NEVER used as an export source.
+        """
+        if mask is not None and self._document is not None:
+            if (mask.height, mask.width) != (self._document.height, self._document.width):
+                raise ValueError(
+                    f"Mask shape ({mask.height}, {mask.width}) does not match "
+                    f"document shape ({self._document.height}, {self._document.width})."
+                )
+        self._result_mask = mask
+        self._rebuild_display_image()
+        self.update()
+
+    def set_overlay_mask(
+        self,
+        overlay: np.ndarray | None,
+        color: tuple[int, int, int, int] = (230, 50, 180, 120),
+    ) -> None:
+        """Render a semi-transparent colored overlay where overlay > 0."""
+        if overlay is None or self._document is None:
+            self._overlay_image = None
+            self.update()
+            return
+
+        arr = np.asarray(overlay)
+        if arr.shape != (self._document.height, self._document.width):
+            raise ValueError(
+                f"Overlay shape {arr.shape} does not match "
+                f"document shape ({self._document.height}, {self._document.width})."
+            )
+
+        rgba_overlay = np.zeros(
+            (self._document.height, self._document.width, 4), dtype=np.uint8
+        )
+        rgba_overlay[arr > 0] = np.array(color, dtype=np.uint8)
+        self._overlay_image = QImage(
+            rgba_overlay.data,
+            self._document.width,
+            self._document.height,
+            self._document.width * 4,
+            QImage.Format.Format_RGBA8888,
+        ).copy()
+        self.update()
+
+    def sync_viewport_from(self, other: ImageCanvas) -> None:
+        """Mirror zoom and pan state from another ImageCanvas without re-emitting signals."""
+        self._sync_mapper_viewport()
+        self._mapper.zoom = other._mapper.zoom
+        self._mapper.pan_x = other._mapper.pan_x
+        self._mapper.pan_y = other._mapper.pan_y
+        self.update()
+
+    def _rebuild_display_image(self) -> None:
+        """Rebuild the display-only QImage from document.rgba and optional result mask."""
+        if self._document is None:
+            self._display_image = None
+            return
+
+        # Display buffer only: NEVER used for export.
+        if self._result_mask is None:
+            rgba = np.ascontiguousarray(self._document.rgba)
+        else:
+            rgba = np.array(self._document.rgba, dtype=np.uint8, copy=True)
+            rgba[:, :, 3] = np.minimum(
+                self._result_mask.data, self._document.original_alpha
+            )
+
+        self._display_image = QImage(
+            rgba.data,
+            self._document.width,
+            self._document.height,
+            self._document.width * 4,
+            QImage.Format.Format_RGBA8888,
+        ).copy()
 
     def set_preview_background(
         self, background: PreviewBackground, custom_color: QColor | None = None
@@ -327,6 +400,7 @@ class ImageCanvas(QWidget):
         self._mapper.pan_x = 0.0
         self._mapper.pan_y = 0.0
         self.zoom_changed.emit(self._mapper.effective_scale())
+        self.viewport_changed.emit()
         self.update()
 
     def zoom_to_100(self) -> None:
@@ -336,6 +410,7 @@ class ImageCanvas(QWidget):
         self._mapper.pan_x = 0.0
         self._mapper.pan_y = 0.0
         self.zoom_changed.emit(self._mapper.effective_scale())
+        self.viewport_changed.emit()
         self.update()
 
     def zoom_in(self, factor: float = 1.25) -> None:
@@ -425,6 +500,7 @@ class ImageCanvas(QWidget):
             self._pan_last_pos = pos
             self._mapper.pan_x += delta.x()
             self._mapper.pan_y += delta.y()
+            self.viewport_changed.emit()
             self.update()
             event.accept()
             return
@@ -505,6 +581,9 @@ class ImageCanvas(QWidget):
         # Draw display-only QImage onto logical widget rect.
         painter.drawImage(img_qrect, self._display_image)
 
+        if self._overlay_image is not None:
+            painter.drawImage(img_qrect, self._overlay_image)
+
         # Crisp 1px image frame
         painter.setPen(QPen(QColor(100, 100, 100), 1.0))
         painter.drawRect(img_qrect)
@@ -544,6 +623,7 @@ class ImageCanvas(QWidget):
         self._mapper.pan_y += anchor.y() - new_wy
 
         self.zoom_changed.emit(scale)
+        self.viewport_changed.emit()
         self.update()
 
     def _emit_hover_pixel(self, pos: QPointF) -> None:

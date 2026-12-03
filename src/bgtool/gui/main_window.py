@@ -1,9 +1,14 @@
-"""Main PySide6 application window for bgtool M1."""
+"""Main PySide6 application window for bgtool."""
 
 from __future__ import annotations
 
+import importlib
+import threading
+import uuid
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
 from PySide6.QtGui import QAction, QCloseEvent, QColor
 from PySide6.QtWidgets import (
@@ -16,23 +21,52 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMessageBox,
+    QSplitter,
+    QTabWidget,
     QToolBar,
     QVBoxLayout,
     QWidget,
 )
 
 from bgtool.core.contracts import (
+    BackgroundAnalyzer,
     BgToolError,
     CropRect,
     ExportService,
     ImageDocument,
     ImageIOService,
+    JobCancelledError,
+    JobRequest,
+    ModelNotAvailableError,
     OutputConfig,
+    SegmentationResult,
+    Segmenter,
     UnsupportedFormatError,
     UnsupportedFormatPolicy,
 )
 from bgtool.gui.crop_panel import CropPanel
 from bgtool.gui.image_canvas import ImageCanvas, PreviewBackground
+from bgtool.gui.segmentation_panel import SegmentationPanel
+
+
+class _SimpleCancellationToken:
+    """Thread-safe cooperative cancellation token implementing CancellationToken."""
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+
+    def cancel(self) -> None:
+        """Signal cooperative cancellation."""
+        self._event.set()
+
+    def is_cancelled(self) -> bool:
+        """Return True if cancellation has been requested."""
+        return self._event.is_set()
+
+    def raise_if_cancelled(self) -> None:
+        """Raise JobCancelledError if cancellation has been requested."""
+        if self._event.is_set():
+            raise JobCancelledError("Segmentation job was cancelled by user.")
 
 
 class _LoadWorker(QObject):
@@ -67,16 +101,89 @@ class _LoadWorker(QObject):
             self.finished.emit()
 
 
+class _SegmentationWorker(QObject):
+    """Background QObject worker running analysis and segmentation off the UI thread."""
+
+    succeeded = Signal(str, str, int, object, object)
+    failed = Signal(str, str, int, object, object)
+    cancelled = Signal(str, str, int, object)
+    finished = Signal()
+
+    def __init__(
+        self,
+        job_id: str,
+        document: ImageDocument,
+        analyzer: BackgroundAnalyzer,
+        segmenter: Segmenter,
+        request: JobRequest,
+        cancel_token: _SimpleCancellationToken,
+    ) -> None:
+        super().__init__()
+        self._job_id = job_id
+        self._doc = document
+        self._analyzer = analyzer
+        self._segmenter = segmenter
+        self._request = request
+        self._cancel_token = cancel_token
+
+    @Slot()
+    def run(self) -> None:
+        doc_id = self._doc.document_id
+        doc_version = self._doc.version
+        try:
+            self._cancel_token.raise_if_cancelled()
+            analysis = self._analyzer.analyze(self._doc)
+            self._cancel_token.raise_if_cancelled()
+            result = self._segmenter.segment(
+                self._doc, analysis, self._request, self._cancel_token
+            )
+            self._cancel_token.raise_if_cancelled()
+        except JobCancelledError:
+            self.cancelled.emit(self._job_id, doc_id, doc_version, self._cancel_token)
+        except Exception as exc:
+            if self._cancel_token.is_cancelled():
+                self.cancelled.emit(self._job_id, doc_id, doc_version, self._cancel_token)
+            else:
+                self.failed.emit(
+                    self._job_id, doc_id, doc_version, self._cancel_token, exc
+                )
+        else:
+            self.succeeded.emit(
+                self._job_id, doc_id, doc_version, self._cancel_token, result
+            )
+        finally:
+            self.finished.emit()
+
+
+def _resolve_symbol(module_candidates: tuple[str, ...], symbol_name: str) -> Any:
+    """Lazily resolve a class/symbol across candidate module paths."""
+    for mod_name in module_candidates:
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        if hasattr(mod, symbol_name):
+            return getattr(mod, symbol_name)
+    raise ModelNotAvailableError(
+        f"無法載入元件 '{symbol_name}'（候選模組：{', '.join(module_candidates)}）。"
+    )
+
+
 class MainWindow(QMainWindow):
-    """Primary desktop window integrating ImageCanvas, CropPanel, and safe I/O."""
+    """Primary desktop window integrating dual canvases, crop, and AI segmentation."""
 
     document_loaded = Signal(object)
     load_failed = Signal(object)
+    segmentation_finished = Signal(object)
+    segmentation_failed = Signal(object)
+    segmentation_cancelled = Signal()
 
     def __init__(
         self,
         loader: ImageIOService | None = None,
         exporter: ExportService | None = None,
+        analyzer: BackgroundAnalyzer | None = None,
+        segmenter: Segmenter | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -90,27 +197,42 @@ class MainWindow(QMainWindow):
 
         self._loader: ImageIOService = loader
         self._exporter: ExportService = exporter
+        self._analyzer: BackgroundAnalyzer | None = analyzer
+        self._segmenter: Segmenter | None = segmenter
+
         self._document: ImageDocument | None = None
         self._document_version: int = 0
+        self._segmentation_result: SegmentationResult | None = None
         self._load_request_id: int = 0
-        self._active_workers: list[tuple[QThread, _LoadWorker]] = []
+        self._active_workers: list[tuple[QThread, QObject]] = []
+
+        self._active_seg_job_id: str | None = None
+        self._active_seg_token: _SimpleCancellationToken | None = None
+        self._syncing_viewports: bool = False
 
         self.setWindowTitle("bgtool — 智慧圖片去背與精確裁切工具")
-        self.resize(1200, 800)
+        self.resize(1320, 840)
 
         self._build_canvas()
         self._build_toolbar()
         self._build_right_dock()
         self._build_status_bar()
         self._connect_signals()
+        self._apply_view_mode(self.segmentation_panel.view_mode())
 
     # ------------------------------------------------------------------
     # UI Construction
     # ------------------------------------------------------------------
 
     def _build_canvas(self) -> None:
-        self.canvas = ImageCanvas(self)
-        self.setCentralWidget(self.canvas)
+        self.canvas_splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        self.canvas = ImageCanvas(self.canvas_splitter)
+        self.result_canvas = ImageCanvas(self.canvas_splitter)
+        self.canvas_splitter.addWidget(self.canvas)
+        self.canvas_splitter.addWidget(self.result_canvas)
+        self.canvas_splitter.setStretchFactor(0, 1)
+        self.canvas_splitter.setStretchFactor(1, 1)
+        self.setCentralWidget(self.canvas_splitter)
 
     def _build_toolbar(self) -> None:
         toolbar = QToolBar("主工具列", self)
@@ -122,6 +244,12 @@ class MainWindow(QMainWindow):
         self.actual_size_action = QAction("100%", self)
         self.zoom_in_action = QAction("放大", self)
         self.zoom_out_action = QAction("縮小", self)
+
+        self.run_seg_action = QAction("執行去背", self)
+        self.run_seg_action.setEnabled(False)
+        self.cancel_seg_action = QAction("取消去背", self)
+        self.cancel_seg_action.setEnabled(False)
+
         self.export_action = QAction("匯出 PNG", self)
         self.export_action.setEnabled(False)
 
@@ -142,10 +270,13 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self.bg_combo)
 
         toolbar.addSeparator()
+        toolbar.addAction(self.run_seg_action)
+        toolbar.addAction(self.cancel_seg_action)
+        toolbar.addSeparator()
         toolbar.addAction(self.export_action)
 
     def _build_right_dock(self) -> None:
-        self.right_dock = QDockWidget("裁切與圖片資訊", self)
+        self.right_dock = QDockWidget("去背、裁切與圖片資訊", self)
         self.right_dock.setFeatures(
             QDockWidget.DockWidgetFeature.DockWidgetMovable
             | QDockWidget.DockWidgetFeature.DockWidgetFloatable
@@ -157,8 +288,12 @@ class MainWindow(QMainWindow):
         container = QWidget(self.right_dock)
         layout = QVBoxLayout(container)
 
-        self.crop_panel = CropPanel(container)
-        layout.addWidget(self.crop_panel)
+        self.side_tabs = QTabWidget(container)
+        self.segmentation_panel = SegmentationPanel(self.side_tabs)
+        self.crop_panel = CropPanel(self.side_tabs)
+        self.side_tabs.addTab(self.segmentation_panel, "智慧去背")
+        self.side_tabs.addTab(self.crop_panel, "精確裁切")
+        layout.addWidget(self.side_tabs)
 
         info_group = QGroupBox("圖片資訊", container)
         info_form = QFormLayout(info_group)
@@ -196,21 +331,37 @@ class MainWindow(QMainWindow):
 
     def _connect_signals(self) -> None:
         self.open_action.triggered.connect(self.open_image_dialog)
-        self.fit_action.triggered.connect(self.canvas.zoom_to_fit)
-        self.actual_size_action.triggered.connect(self.canvas.zoom_to_100)
-        self.zoom_in_action.triggered.connect(lambda: self.canvas.zoom_in())
-        self.zoom_out_action.triggered.connect(lambda: self.canvas.zoom_out())
+        self.fit_action.triggered.connect(self._zoom_to_fit_active)
+        self.actual_size_action.triggered.connect(self._zoom_to_100_active)
+        self.zoom_in_action.triggered.connect(self._zoom_in_active)
+        self.zoom_out_action.triggered.connect(self._zoom_out_active)
+        self.run_seg_action.triggered.connect(self.run_segmentation)
+        self.cancel_seg_action.triggered.connect(self.cancel_segmentation)
         self.export_action.triggered.connect(lambda: self.export_image())
 
         self.bg_combo.currentIndexChanged.connect(self._on_bg_combo_changed)
         self.bg_combo.activated.connect(self._on_bg_combo_activated)
 
-        self.canvas.pixel_hovered.connect(self._on_pixel_hovered)
-        self.canvas.hover_left.connect(self._on_hover_left)
-        self.canvas.crop_rect_changed.connect(self.crop_panel.set_crop_rect)
+        for canvas in (self.canvas, self.result_canvas):
+            canvas.pixel_hovered.connect(self._on_pixel_hovered)
+            canvas.hover_left.connect(self._on_hover_left)
+
+        self.canvas.crop_rect_changed.connect(self._on_left_canvas_crop_changed)
+        self.result_canvas.crop_rect_changed.connect(self._on_right_canvas_crop_changed)
+
+        self.canvas.viewport_changed.connect(
+            lambda: self._sync_canvas_viewport(self.canvas, self.result_canvas)
+        )
+        self.result_canvas.viewport_changed.connect(
+            lambda: self._sync_canvas_viewport(self.result_canvas, self.canvas)
+        )
 
         self.crop_panel.crop_rect_changed.connect(self._on_crop_panel_changed)
         self.crop_panel.export_requested.connect(lambda: self.export_image())
+
+        self.segmentation_panel.run_requested.connect(self.run_segmentation)
+        self.segmentation_panel.cancel_requested.connect(self.cancel_segmentation)
+        self.segmentation_panel.view_mode_changed.connect(self._apply_view_mode)
 
     # ------------------------------------------------------------------
     # Public API
@@ -224,11 +375,16 @@ class MainWindow(QMainWindow):
         """Return the active document version counter."""
         return self._document_version
 
+    def segmentation_result(self) -> SegmentationResult | None:
+        """Return the active SegmentationResult for the current document."""
+        return self._segmentation_result
+
     def set_preview_background(
         self, background: PreviewBackground, custom_color: QColor | None = None
     ) -> None:
-        """Switch preview background mode programmatically and update combo box."""
+        """Switch preview background mode programmatically on both canvases."""
         self.canvas.set_preview_background(background, custom_color)
+        self.result_canvas.set_preview_background(background, custom_color)
         idx = self.bg_combo.findData(background)
         if idx >= 0 and self.bg_combo.currentIndex() != idx:
             self.bg_combo.blockSignals(True)
@@ -274,7 +430,84 @@ class MainWindow(QMainWindow):
         thread.start()
         return request_id
 
-    def export_image(self, output_dir: Path | None = None) -> tuple[Path, ...] | None:
+    def run_segmentation(self) -> str | None:
+        """Start background segmentation on the active document; returns job_id."""
+        if self._document is None:
+            self.status_msg_label.setText("去背失敗：尚未載入圖片")
+            return None
+
+        try:
+            analyzer, segmenter = self._ensure_segmentation_engine()
+        except Exception as exc:
+            QMessageBox.warning(self, "去背引擎初始化失敗", str(exc))
+            self.status_msg_label.setText(f"去背引擎初始化失敗：{exc}")
+            self.segmentation_failed.emit(exc)
+            return None
+
+        # Cancel any prior in-flight segmentation job before starting a new one.
+        if self._active_seg_token is not None:
+            self._active_seg_token.cancel()
+
+        doc = self._document
+        job_id = str(uuid.uuid4())
+        token = _SimpleCancellationToken()
+        self._active_seg_job_id = job_id
+        self._active_seg_token = token
+
+        request = JobRequest(
+            job_id=job_id,
+            document_id=doc.document_id,
+            document_version=doc.version,
+            mode=self.segmentation_panel.selected_mode(),
+            model_id=self.segmentation_panel.selected_model_id(),
+            shadow_policy=self.segmentation_panel.shadow_policy(),
+        )
+
+        self.segmentation_panel.set_running(True)
+        self.run_seg_action.setEnabled(False)
+        self.cancel_seg_action.setEnabled(True)
+        self.status_msg_label.setText("去背處理中...")
+
+        thread = QThread(self)
+        worker = _SegmentationWorker(
+            job_id=job_id,
+            document=doc,
+            analyzer=analyzer,
+            segmenter=segmenter,
+            request=request,
+            cancel_token=token,
+        )
+        worker.moveToThread(thread)
+
+        pair = (thread, worker)
+        self._active_workers.append(pair)
+
+        thread.started.connect(worker.run)
+        worker.succeeded.connect(self._on_seg_succeeded)
+        worker.failed.connect(self._on_seg_failed)
+        worker.cancelled.connect(self._on_seg_cancelled)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(lambda: self._cleanup_worker(pair))
+        thread.finished.connect(thread.deleteLater)
+
+        thread.start()
+        return job_id
+
+    def cancel_segmentation(self) -> None:
+        """Request cooperative cancellation for the active segmentation job."""
+        if self._active_seg_token is None:
+            return
+        self._active_seg_token.cancel()
+        self.status_msg_label.setText("正在取消...")
+        self.segmentation_panel.cancel_btn.setEnabled(False)
+        self.cancel_seg_action.setEnabled(False)
+
+    def export_image(
+        self,
+        output_dir: Path | None = None,
+        include_mask: bool = True,
+    ) -> tuple[Path, ...] | None:
         """Validate crop state and export via ExportService (never from display QImage)."""
         if self._document is None:
             self.status_msg_label.setText("匯出失敗：尚未載入圖片")
@@ -298,11 +531,20 @@ class MainWindow(QMainWindow):
             target_dir = Path(output_dir)
 
         crop_rect = self.crop_panel.current_crop_rect()
-        config = OutputConfig(output_dir=target_dir, crop_rect=crop_rect)
+        mask = (
+            self._segmentation_result.composite_mask
+            if (include_mask and self._segmentation_result is not None)
+            else None
+        )
+        config = OutputConfig(
+            output_dir=target_dir,
+            crop_rect=crop_rect,
+            edge_decontamination=self.segmentation_panel.edge_decontamination(),
+        )
 
         try:
             output_paths, _manifest_path = self._exporter.export(
-                self._document, None, config
+                self._document, mask, config
             )
         except BgToolError as exc:
             QMessageBox.warning(self, "匯出失敗", str(exc))
@@ -318,7 +560,67 @@ class MainWindow(QMainWindow):
         return output_paths
 
     # ------------------------------------------------------------------
-    # Slots & Events
+    # Lazy Engine Initialization
+    # ------------------------------------------------------------------
+
+    def _ensure_segmentation_engine(self) -> tuple[BackgroundAnalyzer, Segmenter]:
+        """Lazily instantiate default analyzer and hybrid segmenter on first run."""
+        if self._analyzer is None:
+            from bgtool.core.analysis import LabBackgroundAnalyzer
+
+            self._analyzer = LabBackgroundAnalyzer()
+
+        if self._segmenter is None:
+            from bgtool.models.cache_manager import ModelCacheManager
+            from bgtool.models.registry import ModelRegistry
+            from bgtool.models.rembg_adapter import (
+                REMBG_DOWNLOAD_SPECS,
+                RembgModelAdapter,
+            )
+
+            cache_manager = ModelCacheManager()
+            registry = ModelRegistry()
+            for model_id in REMBG_DOWNLOAD_SPECS:
+                registry.register_adapter(
+                    RembgModelAdapter(
+                        model_id=model_id,
+                        cache_manager=cache_manager,
+                        allow_auto_download=True,
+                    )
+                )
+
+            matting_cls = _resolve_symbol(
+                (
+                    "bgtool.models",
+                    "bgtool.models.birefnet_matting",
+                    "bgtool.models.birefnet_matting_adapter",
+                    "bgtool.models.matting_adapter",
+                ),
+                "BiRefNetMattingAdapter",
+            )
+            try:
+                matting_adapter = matting_cls(cache_manager=cache_manager)
+            except TypeError:
+                matting_adapter = matting_cls()
+            if hasattr(matting_adapter, "info"):
+                registry.register_adapter(matting_adapter)
+
+            segmenter_cls = _resolve_symbol(
+                (
+                    "bgtool.core",
+                    "bgtool.core.hybrid_segmenter",
+                ),
+                "SmartHybridSegmenter",
+            )
+            self._segmenter = segmenter_cls(
+                registry=registry, analyzer=self._analyzer
+            )
+
+        assert self._analyzer is not None and self._segmenter is not None
+        return self._analyzer, self._segmenter
+
+    # ------------------------------------------------------------------
+    # Slots & View Helpers
     # ------------------------------------------------------------------
 
     @Slot(int, object)
@@ -327,13 +629,26 @@ class MainWindow(QMainWindow):
         if request_id != self._load_request_id:
             return
 
+        if self._active_seg_token is not None:
+            self._active_seg_token.cancel()
+        self._active_seg_job_id = None
+        self._active_seg_token = None
+        self._segmentation_result = None
+
         self._document = document
         self._document_version += 1
 
         self.canvas.set_document(document)
+        self.result_canvas.set_document(document)
         self.crop_panel.set_image_size(document.width, document.height)
+        self.segmentation_panel.clear()
+        self.segmentation_panel.set_running(False)
+
+        self.run_seg_action.setEnabled(True)
+        self.cancel_seg_action.setEnabled(False)
         self.export_action.setEnabled(True)
 
+        self._apply_view_mode(self.segmentation_panel.view_mode())
         self._update_info_panel(document)
         self.status_size_label.setText(f"尺寸: {document.width}×{document.height}")
         self.status_coord_label.setText("X: -, Y: -")
@@ -366,21 +681,158 @@ class MainWindow(QMainWindow):
         self.status_msg_label.setText(f"{title}：{exc}")
         self.load_failed.emit(exc)
 
+    @Slot(str, str, int, object, object)
+    def _on_seg_succeeded(
+        self,
+        job_id: str,
+        doc_id: str,
+        doc_version: int,
+        token: _SimpleCancellationToken,
+        result: SegmentationResult,
+    ) -> None:
+        # Strict T25 stale-document and cooperative cancellation guard.
+        if (
+            token.is_cancelled()
+            or job_id != self._active_seg_job_id
+            or self._document is None
+            or self._document.document_id != doc_id
+            or self._document.version != doc_version
+        ):
+            return
+
+        self._active_seg_job_id = None
+        self._active_seg_token = None
+        self._segmentation_result = result
+
+        self.segmentation_panel.set_running(False)
+        self.run_seg_action.setEnabled(True)
+        self.cancel_seg_action.setEnabled(False)
+        self.segmentation_panel.set_result(result)
+        self._apply_view_mode(self.segmentation_panel.view_mode())
+
+        review_suffix = "（需人工複核）" if result.needs_review else ""
+        self.status_msg_label.setText(
+            f"去背完成：耗時 {result.elapsed_seconds:.2f} s{review_suffix}"
+        )
+        self.segmentation_finished.emit(result)
+
+    @Slot(str, str, int, object, object)
+    def _on_seg_failed(
+        self,
+        job_id: str,
+        doc_id: str,
+        doc_version: int,
+        token: _SimpleCancellationToken,
+        exc: Exception,
+    ) -> None:
+        if (
+            token.is_cancelled()
+            or job_id != self._active_seg_job_id
+            or self._document is None
+            or self._document.document_id != doc_id
+            or self._document.version != doc_version
+        ):
+            return
+
+        self._active_seg_job_id = None
+        self._active_seg_token = None
+        self.segmentation_panel.set_running(False)
+        self.run_seg_action.setEnabled(True)
+        self.cancel_seg_action.setEnabled(False)
+
+        QMessageBox.warning(self, "去背失敗", str(exc))
+        self.status_msg_label.setText(f"去背失敗：{exc}")
+        self.segmentation_failed.emit(exc)
+
+    @Slot(str, str, int, object)
+    def _on_seg_cancelled(
+        self,
+        job_id: str,
+        doc_id: str,
+        doc_version: int,
+        token: _SimpleCancellationToken,
+    ) -> None:
+        del token
+        if (
+            job_id != self._active_seg_job_id
+            or self._document is None
+            or self._document.document_id != doc_id
+            or self._document.version != doc_version
+        ):
+            return
+
+        self._active_seg_job_id = None
+        self._active_seg_token = None
+        self.segmentation_panel.set_running(False)
+        self.run_seg_action.setEnabled(True)
+        self.cancel_seg_action.setEnabled(False)
+        self.status_msg_label.setText("去背已取消")
+        self.segmentation_cancelled.emit()
+
+    @Slot(str)
+    def _apply_view_mode(self, view_mode: str) -> None:
+        result = self._segmentation_result
+        mask = result.composite_mask if result is not None else None
+
+        if view_mode == "side_by_side":
+            self.canvas.setVisible(True)
+            self.result_canvas.setVisible(True)
+            self.canvas.set_result_mask(None)
+            self.canvas.set_overlay_mask(None)
+            self.result_canvas.set_result_mask(mask)
+            self.result_canvas.set_overlay_mask(None)
+        elif view_mode == "result_only":
+            self.canvas.setVisible(False)
+            self.result_canvas.setVisible(True)
+            self.result_canvas.set_result_mask(mask)
+            self.result_canvas.set_overlay_mask(None)
+        elif view_mode == "overlay":
+            self.canvas.setVisible(True)
+            self.result_canvas.setVisible(False)
+            self.canvas.set_result_mask(None)
+            overlay_arr = (mask.data > 0).astype(np.uint8) if mask is not None else None
+            self.canvas.set_overlay_mask(overlay_arr, color=(230, 50, 180, 120))
+        elif view_mode == "disagreement":
+            self.canvas.setVisible(True)
+            self.result_canvas.setVisible(False)
+            self.canvas.set_result_mask(None)
+            disagree = None
+            if result is not None:
+                disagree = result.debug_masks.get("disagreement")
+                if disagree is None:
+                    disagree = result.debug_masks.get("model_disagreement")
+            self.canvas.set_overlay_mask(disagree, color=(255, 140, 0, 160))
+
     @Slot(int)
     def _on_bg_combo_changed(self, index: int) -> None:
-        bg = self.bg_combo.itemData(index)
-        if isinstance(bg, PreviewBackground):
+        bg = self._coerce_preview_bg(self.bg_combo.itemData(index))
+        if bg is not None:
             self.canvas.set_preview_background(bg)
+            self.result_canvas.set_preview_background(bg)
 
     @Slot(int)
     def _on_bg_combo_activated(self, index: int) -> None:
-        bg = self.bg_combo.itemData(index)
+        bg = self._coerce_preview_bg(self.bg_combo.itemData(index))
         if bg == PreviewBackground.CUSTOM:
             color = QColorDialog.getColor(
                 self.canvas.custom_background_color(), self, "選擇預覽背景顏色"
             )
             if color.isValid():
                 self.canvas.set_preview_background(PreviewBackground.CUSTOM, color)
+                self.result_canvas.set_preview_background(
+                    PreviewBackground.CUSTOM, color
+                )
+
+    @staticmethod
+    def _coerce_preview_bg(value: object) -> PreviewBackground | None:
+        if isinstance(value, PreviewBackground):
+            return value
+        if isinstance(value, str):
+            try:
+                return PreviewBackground(value)
+            except ValueError:
+                return None
+        return None
 
     @Slot(int, int, int, int, int, int)
     def _on_pixel_hovered(
@@ -395,9 +847,47 @@ class MainWindow(QMainWindow):
         self.status_rgba_label.setText("RGBA(-, -, -, -)")
 
     @Slot(object)
+    def _on_left_canvas_crop_changed(self, rect: CropRect | None) -> None:
+        self.result_canvas.set_crop_rect(rect)
+        self.crop_panel.set_crop_rect(rect)
+
+    @Slot(object)
+    def _on_right_canvas_crop_changed(self, rect: CropRect | None) -> None:
+        self.canvas.set_crop_rect(rect)
+        self.crop_panel.set_crop_rect(rect)
+
+    @Slot(object)
     def _on_crop_panel_changed(self, rect: CropRect | None) -> None:
         self.canvas.set_crop_rect(rect)
         self.canvas.set_crop_enabled(rect is not None)
+        self.result_canvas.set_crop_rect(rect)
+        self.result_canvas.set_crop_enabled(rect is not None)
+
+    def _sync_canvas_viewport(self, source: ImageCanvas, target: ImageCanvas) -> None:
+        if self._syncing_viewports:
+            return
+        self._syncing_viewports = True
+        try:
+            target.sync_viewport_from(source)
+        finally:
+            self._syncing_viewports = False
+
+    def _active_canvas(self) -> ImageCanvas:
+        if not self.canvas.isVisible() and self.result_canvas.isVisible():
+            return self.result_canvas
+        return self.canvas
+
+    def _zoom_to_fit_active(self) -> None:
+        self._active_canvas().zoom_to_fit()
+
+    def _zoom_to_100_active(self) -> None:
+        self._active_canvas().zoom_to_100()
+
+    def _zoom_in_active(self) -> None:
+        self._active_canvas().zoom_in()
+
+    def _zoom_out_active(self) -> None:
+        self._active_canvas().zoom_out()
 
     def _update_info_panel(self, doc: ImageDocument) -> None:
         self.size_info_label.setText(f"{doc.width} × {doc.height} px")
@@ -411,11 +901,13 @@ class MainWindow(QMainWindow):
         else:
             self.warnings_info_label.setText("無")
 
-    def _cleanup_worker(self, pair: tuple[QThread, _LoadWorker]) -> None:
+    def _cleanup_worker(self, pair: tuple[QThread, QObject]) -> None:
         if pair in self._active_workers:
             self._active_workers.remove(pair)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self._active_seg_token is not None:
+            self._active_seg_token.cancel()
         for thread, _worker in list(self._active_workers):
             thread.quit()
             thread.wait(3000)

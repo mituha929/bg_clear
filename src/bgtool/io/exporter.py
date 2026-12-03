@@ -21,6 +21,7 @@ from bgtool.core.contracts import (
     ObjectInstance,
     OutputConfig,
 )
+from bgtool.core.matting import decontaminate_semi_transparent_edges
 from bgtool.io.naming import (
     _paths_match,
     _to_fs_path,
@@ -80,10 +81,9 @@ class PngExporter(ExportService):
                 raise ValueError(f"Mask dtype must be uint8, got {mask.data.dtype}.")
 
             final_alpha = np.minimum(mask.data, document.original_alpha)
-            if config.edge_decontamination == EdgeDecontaminationMode.OFF:
-                out_rgba[:, :, 3] = final_alpha
-            else:
-                out_rgba[:, :, 3] = final_alpha
+            if config.edge_decontamination == EdgeDecontaminationMode.SEMI_TRANSPARENT_ONLY:
+                out_rgba = decontaminate_semi_transparent_edges(out_rgba, final_alpha)
+            out_rgba[:, :, 3] = final_alpha
 
         if config.crop_rect is not None:
             x, y, r, b = config.crop_rect.as_box()

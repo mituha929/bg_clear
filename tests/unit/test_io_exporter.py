@@ -319,3 +319,61 @@ def test_mask_shape_mismatch_and_verification_failure_cleanup(
     assert exc_info.value.error_code == "EXPORT_VERIFICATION_FAILED"
     assert list(out_dir.glob("*")) == []
 
+
+def test_edge_decontamination_semi_transparent_only_vs_off(tmp_path: Path) -> None:
+    rgba = np.zeros((12, 12, 4), dtype=np.uint8)
+    rgba[:, :5, :] = [0, 255, 0, 255]        # Background green (alpha -> 0)
+    rgba[:, 5, :] = [128, 128, 0, 255]       # Contaminated boundary (0 < alpha < 255)
+    rgba[:, 6:, :] = [255, 0, 0, 255]        # Foreground red (alpha -> 255)
+
+    doc = _make_sample_document(tmp_path / "decontam.png", rgba)
+    doc_rgba_snapshot = doc.rgba.copy()
+    assert doc.rgba.flags.writeable is False
+
+    mask_arr = np.zeros((12, 12), dtype=np.uint8)
+    mask_arr[:, 5] = 128
+    mask_arr[:, 6:] = 255
+    mask = Mask(data=mask_arr, source="matting")
+
+    exporter = PngExporter()
+    out_dir = tmp_path / "decontam_out"
+
+    # Mode: SEMI_TRANSPARENT_ONLY
+    paths_on, _ = exporter.export(
+        doc,
+        mask,
+        OutputConfig(
+            output_dir=out_dir,
+            edge_decontamination=EdgeDecontaminationMode.SEMI_TRANSPARENT_ONLY,
+        ),
+    )
+    with Image.open(paths_on[0]) as im_on:
+        arr_on = np.asarray(im_on, dtype=np.uint8)
+
+    assert np.array_equal(arr_on[:, :, 3], mask_arr)
+    # Opaque (alpha == 255) and fully transparent (alpha == 0) RGB must stay bit-identical
+    assert np.array_equal(arr_on[:, 6:, :3], doc_rgba_snapshot[:, 6:, :3])
+    assert np.array_equal(arr_on[:, :5, :3], doc_rgba_snapshot[:, :5, :3])
+    # Semi-transparent boundary (0 < alpha < 255) must have background green bleed reduced toward red
+    assert not np.array_equal(arr_on[:, 5, :3], doc_rgba_snapshot[:, 5, :3])
+    assert np.all(arr_on[:, 5, 0] > 200)
+    assert np.all(arr_on[:, 5, 1] < 50)
+
+    # Mode: OFF must keep ALL RGB pixels 100% bit-identical across the entire image
+    paths_off, _ = exporter.export(
+        doc,
+        mask,
+        OutputConfig(
+            output_dir=out_dir,
+            edge_decontamination=EdgeDecontaminationMode.OFF,
+        ),
+    )
+    with Image.open(paths_off[0]) as im_off:
+        arr_off = np.asarray(im_off, dtype=np.uint8)
+
+    assert np.array_equal(arr_off[:, :, :3], doc_rgba_snapshot[:, :, :3])
+    assert np.array_equal(arr_off[:, :, 3], mask_arr)
+    # Document pixels in memory remain completely untouched
+    assert np.array_equal(doc.rgba, doc_rgba_snapshot)
+
+
