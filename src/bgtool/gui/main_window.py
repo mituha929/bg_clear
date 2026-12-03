@@ -7,7 +7,7 @@ import importlib
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import numpy as np
 from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
@@ -46,6 +46,7 @@ from bgtool.core.contracts import (
     ImageIOService,
     JobCancelledError,
     JobRequest,
+    JobStatus,
     Mask,
     ModelNotAvailableError,
     MultiObjectOutputMode,
@@ -61,11 +62,20 @@ from bgtool.core.instances import (
     compute_bbox_from_alpha,
     detect_instance_overlaps,
 )
+from bgtool.gui.batch_panel import BatchPanel
 from bgtool.gui.brush_panel import BrushPanel
 from bgtool.gui.crop_panel import CropPanel
 from bgtool.gui.image_canvas import ImageCanvas, PreviewBackground
 from bgtool.gui.object_list_panel import ObjectListPanel
 from bgtool.gui.segmentation_panel import SegmentationPanel
+from bgtool.services.batch_service import (
+    BatchCancellationToken,
+    BatchConfig,
+    BatchItemState,
+    BatchService,
+    BatchSummary,
+    discover_batch_paths,
+)
 from bgtool.services.edit_history import (
     COMPOSITE_TARGET_ID,
     EditCommand,
@@ -252,6 +262,59 @@ class _PromptWorker(QObject):
             self.finished.emit()
 
 
+class _BatchWorker(QObject):
+    """Background QObject worker running BatchService sequentially off the UI thread."""
+
+    item_updated = Signal(str, int, int, object)
+    succeeded = Signal(str, object)
+    failed = Signal(str, object)
+    finished = Signal()
+
+    def __init__(
+        self,
+        batch_run_id: str,
+        batch_service: BatchService,
+        config: BatchConfig,
+        cancel_token: BatchCancellationToken,
+        paths: tuple[Path, ...] | None = None,
+        previous_summary: BatchSummary | None = None,
+    ) -> None:
+        super().__init__()
+        self._batch_run_id = batch_run_id
+        self._batch_service = batch_service
+        self._config = config
+        self._cancel_token = cancel_token
+        self._paths = paths
+        self._previous_summary = previous_summary
+
+    @Slot()
+    def run(self) -> None:
+        def _on_progress(idx: int, total: int, state: BatchItemState) -> None:
+            self.item_updated.emit(self._batch_run_id, idx, total, state)
+
+        try:
+            if self._previous_summary is not None:
+                summary = self._batch_service.retry_failed(
+                    self._previous_summary,
+                    self._config,
+                    cancel_token=self._cancel_token,
+                    progress_callback=_on_progress,
+                )
+            else:
+                summary = self._batch_service.run_batch(
+                    self._paths or (),
+                    self._config,
+                    cancel_token=self._cancel_token,
+                    progress_callback=_on_progress,
+                )
+        except Exception as exc:
+            self.failed.emit(self._batch_run_id, exc)
+        else:
+            self.succeeded.emit(self._batch_run_id, summary)
+        finally:
+            self.finished.emit()
+
+
 def _resolve_symbol(module_candidates: tuple[str, ...], symbol_name: str) -> Any:
     """Lazily resolve a class/symbol across candidate module paths."""
     for mod_name in module_candidates:
@@ -277,6 +340,9 @@ class MainWindow(QMainWindow):
     prompt_finished = Signal(object)
     prompt_failed = Signal(object)
     prompt_cancelled = Signal()
+    batch_item_updated = Signal(object)
+    batch_finished = Signal(object)
+    batch_failed = Signal(object)
 
     def __init__(
         self,
@@ -286,6 +352,7 @@ class MainWindow(QMainWindow):
         segmenter: Segmenter | None = None,
         prompt_predictor: Callable[..., ObjectInstance] | None = None,
         parent: QWidget | None = None,
+        batch_service: BatchService | None = None,
     ) -> None:
         super().__init__(parent)
         if loader is None or exporter is None:
@@ -301,6 +368,7 @@ class MainWindow(QMainWindow):
         self._analyzer: BackgroundAnalyzer | None = analyzer
         self._segmenter: Segmenter | None = segmenter
         self._prompt_predictor: Callable[..., ObjectInstance] | None = prompt_predictor
+        self._batch_service: BatchService | None = batch_service
         self._registry: Any = None
 
         self._document: ImageDocument | None = None
@@ -335,6 +403,11 @@ class MainWindow(QMainWindow):
         self._pending_preserve_manual_edits: bool = False
         self._syncing_interaction_mode: bool = False
 
+        # M7 Batch state
+        self._active_batch_run_id: str | None = None
+        self._active_batch_token: BatchCancellationToken | None = None
+        self._last_batch_summary: BatchSummary | None = None
+
         self.setWindowTitle("bgtool — 智慧圖片去背與精確裁切工具")
         self.resize(1360, 860)
 
@@ -365,6 +438,7 @@ class MainWindow(QMainWindow):
         self.addToolBar(toolbar)
 
         self.open_action = QAction("開啟圖片", self)
+        self.import_batch_action = QAction("匯入批次...", self)
         self.fit_action = QAction("適合視窗", self)
         self.actual_size_action = QAction("100%", self)
         self.zoom_in_action = QAction("放大", self)
@@ -387,6 +461,7 @@ class MainWindow(QMainWindow):
         self.redo_action.setEnabled(False)
 
         toolbar.addAction(self.open_action)
+        toolbar.addAction(self.import_batch_action)
         toolbar.addSeparator()
         toolbar.addAction(self.undo_action)
         toolbar.addAction(self.redo_action)
@@ -429,10 +504,12 @@ class MainWindow(QMainWindow):
         self.object_list_panel = ObjectListPanel(self.side_tabs)
         self.brush_panel = BrushPanel(self.side_tabs)
         self.crop_panel = CropPanel(self.side_tabs)
+        self.batch_panel = BatchPanel(self.side_tabs)
         self.side_tabs.addTab(self.segmentation_panel, "智慧去背")
         self.side_tabs.addTab(self.object_list_panel, "多物件管理")
         self.side_tabs.addTab(self.brush_panel, "手動修正")
         self.side_tabs.addTab(self.crop_panel, "精確裁切")
+        self.side_tabs.addTab(self.batch_panel, "批次處理")
         layout.addWidget(self.side_tabs)
 
         info_group = QGroupBox("圖片資訊", container)
@@ -471,6 +548,7 @@ class MainWindow(QMainWindow):
 
     def _connect_signals(self) -> None:
         self.open_action.triggered.connect(self.open_image_dialog)
+        self.import_batch_action.triggered.connect(self.open_batch_files_dialog)
         self.fit_action.triggered.connect(self._zoom_to_fit_active)
         self.actual_size_action.triggered.connect(self._zoom_to_100_active)
         self.zoom_in_action.triggered.connect(self._zoom_in_active)
@@ -537,6 +615,14 @@ class MainWindow(QMainWindow):
         self.brush_panel.undo_requested.connect(self.undo)
         self.brush_panel.redo_requested.connect(self.redo)
         self.brush_panel.reset_target_requested.connect(self.reset_current_brush_target)
+
+        # Batch panel wiring
+        self.batch_panel.add_files_requested.connect(self.open_batch_files_dialog)
+        self.batch_panel.add_folder_requested.connect(self.open_batch_folder_dialog)
+        self.batch_panel.start_requested.connect(lambda: self.start_batch())
+        self.batch_panel.cancel_requested.connect(self.cancel_batch)
+        self.batch_panel.retry_requested.connect(lambda: self.retry_failed_batch())
+        self.batch_panel.open_for_review_requested.connect(self._on_open_review_path)
 
     # ------------------------------------------------------------------
     # Public API
@@ -1005,6 +1091,272 @@ class MainWindow(QMainWindow):
 
         assert self._analyzer is not None and self._segmenter is not None
         return self._analyzer, self._segmenter
+
+    def _ensure_batch_service(self) -> BatchService:
+        """Lazily construct BatchService reusing MainWindow's loader, engine, and exporter."""
+        if self._batch_service is None:
+            analyzer, segmenter = self._ensure_segmentation_engine()
+            self._batch_service = BatchService(
+                loader=self._loader,
+                analyzer=analyzer,
+                segmenter=segmenter,
+                exporter=self._exporter,
+                model_registry=self._registry,
+            )
+        return self._batch_service
+
+    # ------------------------------------------------------------------
+    # Batch Processing API & Slots
+    # ------------------------------------------------------------------
+
+    def open_batch_files_dialog(self) -> None:
+        """Prompt user for multiple image files and add them to BatchPanel."""
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "匯入批次圖片",
+            "",
+            "圖片檔案 (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff);;所有檔案 (*.*)",
+        )
+        if paths:
+            self.batch_panel.add_paths([Path(p) for p in paths])
+            self.side_tabs.setCurrentWidget(self.batch_panel)
+
+    def open_batch_folder_dialog(self) -> None:
+        """Prompt user for a folder and discover image files into BatchPanel."""
+        folder = QFileDialog.getExistingDirectory(self, "匯入資料夾")
+        if folder:
+            discovered = discover_batch_paths([Path(folder)])
+            self.batch_panel.add_paths(discovered)
+            self.side_tabs.setCurrentWidget(self.batch_panel)
+
+    def _resolve_batch_config(self, target_dir: Path) -> BatchConfig | None:
+        crop_rect: CropRect | None = None
+        if self.batch_panel.apply_crop_enabled():
+            if not self.crop_panel.is_valid():
+                err = self.crop_panel.validation_error() or "裁切參數無效"
+                self.status_msg_label.setText(f"批次處理已阻擋：{err}")
+                return None
+            crop_rect = self.crop_panel.current_crop_rect()
+            if crop_rect is None:
+                self.status_msg_label.setText(
+                    "批次處理已阻擋：已勾選套用裁切，請先設定有效裁切範圍"
+                )
+                return None
+
+        return BatchConfig(
+            output_dir=target_dir,
+            mode=self.segmentation_panel.selected_mode(),
+            model_id=self.segmentation_panel.selected_model_id(),
+            shadow_policy=self.segmentation_panel.shadow_policy(),
+            crop_rect=crop_rect,
+            multi_object_mode=self.batch_panel.multi_object_mode(),
+            tight_crop_objects=self.object_list_panel.tight_crop_objects(),
+            crop_padding=self.object_list_panel.crop_padding(),
+            edge_decontamination=self.segmentation_panel.edge_decontamination(),
+            skip_export_on_needs_review=self.batch_panel.skip_export_on_needs_review(),
+            write_manifest=self.batch_panel.write_manifest(),
+        )
+
+    def start_batch(
+        self,
+        paths: Sequence[Path] | None = None,
+        output_dir: Path | None = None,
+    ) -> str | None:
+        """Start sequential non-blocking batch processing on QThread; returns run_id."""
+        if paths is not None:
+            self.batch_panel.add_paths(paths)
+
+        queued = self.batch_panel.queued_paths()
+        if not queued:
+            self.status_msg_label.setText("批次佇列為空，請先匯入圖片或資料夾")
+            return None
+
+        if output_dir is not None:
+            target_dir = Path(output_dir)
+            self.batch_panel.set_output_dir(target_dir)
+        else:
+            existing_dir = self.batch_panel.output_dir()
+            if existing_dir is None:
+                chosen = QFileDialog.getExistingDirectory(self, "選擇批次輸出資料夾")
+                if not chosen:
+                    return None
+                target_dir = Path(chosen)
+                self.batch_panel.set_output_dir(target_dir)
+            else:
+                target_dir = existing_dir
+
+        config = self._resolve_batch_config(target_dir)
+        if config is None:
+            return None
+
+        try:
+            batch_service = self._ensure_batch_service()
+        except Exception as exc:
+            QMessageBox.warning(self, "批次服務初始化失敗", str(exc))
+            self.status_msg_label.setText(f"批次服務初始化失敗：{exc}")
+            self.batch_failed.emit(exc)
+            return None
+
+        if self._active_batch_token is not None:
+            self._active_batch_token.cancel()
+
+        run_id = str(uuid.uuid4())
+        token = BatchCancellationToken()
+        self._active_batch_run_id = run_id
+        self._active_batch_token = token
+
+        self.batch_panel.reset_statuses_for_run()
+        self.batch_panel.set_running(True)
+        self.status_msg_label.setText(f"批次處理中（共 {len(queued)} 張）...")
+
+        thread = QThread(self)
+        worker = _BatchWorker(
+            batch_run_id=run_id,
+            batch_service=batch_service,
+            config=config,
+            cancel_token=token,
+            paths=queued,
+        )
+        worker.moveToThread(thread)
+
+        pair = (thread, worker)
+        self._active_workers.append(pair)
+
+        thread.started.connect(worker.run)
+        worker.item_updated.connect(self._on_batch_item_updated)
+        worker.succeeded.connect(self._on_batch_succeeded)
+        worker.failed.connect(self._on_batch_failed)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(lambda: self._cleanup_worker(pair))
+        thread.finished.connect(thread.deleteLater)
+
+        thread.start()
+        return run_id
+
+    def cancel_batch(self) -> None:
+        """Request cooperative cancellation for the active batch run."""
+        if self._active_batch_token is None:
+            return
+        self._active_batch_token.cancel()
+        self.status_msg_label.setText("正在取消批次...")
+        self.batch_panel.cancel_btn.setEnabled(False)
+
+    def retry_failed_batch(self, output_dir: Path | None = None) -> str | None:
+        """Re-run only FAILED/CANCELLED items from the previous BatchSummary."""
+        prev = self._last_batch_summary
+        if prev is None or (prev.failed + prev.cancelled) <= 0:
+            self.status_msg_label.setText("目前沒有可重試的失敗或取消項目")
+            return None
+
+        if output_dir is not None:
+            target_dir = Path(output_dir)
+            self.batch_panel.set_output_dir(target_dir)
+        else:
+            existing_dir = self.batch_panel.output_dir()
+            if existing_dir is None:
+                chosen = QFileDialog.getExistingDirectory(self, "選擇批次輸出資料夾")
+                if not chosen:
+                    return None
+                target_dir = Path(chosen)
+                self.batch_panel.set_output_dir(target_dir)
+            else:
+                target_dir = existing_dir
+
+        config = self._resolve_batch_config(target_dir)
+        if config is None:
+            return None
+
+        try:
+            batch_service = self._ensure_batch_service()
+        except Exception as exc:
+            QMessageBox.warning(self, "批次服務初始化失敗", str(exc))
+            self.status_msg_label.setText(f"批次服務初始化失敗：{exc}")
+            self.batch_failed.emit(exc)
+            return None
+
+        if self._active_batch_token is not None:
+            self._active_batch_token.cancel()
+
+        run_id = str(uuid.uuid4())
+        token = BatchCancellationToken()
+        self._active_batch_run_id = run_id
+        self._active_batch_token = token
+
+        retry_paths = [
+            it.source_path
+            for it in prev.items
+            if it.status in (JobStatus.FAILED, JobStatus.CANCELLED)
+        ]
+        self.batch_panel.reset_statuses_for_run(retry_paths)
+        self.batch_panel.set_running(True)
+        self.status_msg_label.setText(f"正在重試失敗項目（{len(retry_paths)} 張）...")
+
+        thread = QThread(self)
+        worker = _BatchWorker(
+            batch_run_id=run_id,
+            batch_service=batch_service,
+            config=config,
+            cancel_token=token,
+            previous_summary=prev,
+        )
+        worker.moveToThread(thread)
+
+        pair = (thread, worker)
+        self._active_workers.append(pair)
+
+        thread.started.connect(worker.run)
+        worker.item_updated.connect(self._on_batch_item_updated)
+        worker.succeeded.connect(self._on_batch_succeeded)
+        worker.failed.connect(self._on_batch_failed)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(lambda: self._cleanup_worker(pair))
+        thread.finished.connect(thread.deleteLater)
+
+        thread.start()
+        return run_id
+
+    @Slot(str, int, int, object)
+    def _on_batch_item_updated(
+        self, batch_run_id: str, idx: int, total: int, state: BatchItemState
+    ) -> None:
+        if batch_run_id != self._active_batch_run_id:
+            return
+        self.batch_panel.update_item_state(idx, total, state)
+        self.batch_item_updated.emit(state)
+
+    @Slot(str, object)
+    def _on_batch_succeeded(self, batch_run_id: str, summary: BatchSummary) -> None:
+        if batch_run_id != self._active_batch_run_id:
+            return
+        self._active_batch_run_id = None
+        self._active_batch_token = None
+        self._last_batch_summary = summary
+
+        self.batch_panel.set_running(False)
+        self.batch_panel.set_summary(summary)
+        self.status_msg_label.setText(
+            f"批次完成：成功 {summary.succeeded}、需複核 {summary.needs_review}、"
+            f"失敗 {summary.failed}、取消 {summary.cancelled}"
+        )
+        self.batch_finished.emit(summary)
+
+    @Slot(str, object)
+    def _on_batch_failed(self, batch_run_id: str, exc: Exception) -> None:
+        if batch_run_id != self._active_batch_run_id:
+            return
+        self._active_batch_run_id = None
+        self._active_batch_token = None
+        self.batch_panel.set_running(False)
+        QMessageBox.warning(self, "批次處理失敗", str(exc))
+        self.status_msg_label.setText(f"批次處理失敗：{exc}")
+        self.batch_failed.emit(exc)
+
+    @Slot(object)
+    def _on_open_review_path(self, path: object) -> None:
+        if isinstance(path, Path):
+            self.load_image(path)
 
     # ------------------------------------------------------------------
     # Slots & View Helpers
@@ -1889,6 +2241,8 @@ class MainWindow(QMainWindow):
             self._active_seg_token.cancel()
         if self._active_prompt_token is not None:
             self._active_prompt_token.cancel()
+        if self._active_batch_token is not None:
+            self._active_batch_token.cancel()
         for thread, _worker in list(self._active_workers):
             thread.quit()
             thread.wait(3000)
