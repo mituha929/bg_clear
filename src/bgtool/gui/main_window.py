@@ -315,6 +315,136 @@ class _BatchWorker(QObject):
             self.finished.emit()
 
 
+class _BaseP2Worker(QObject):
+    """Shared background QObject worker lifecycle for optional P2 jobs."""
+
+    succeeded = Signal(str, str, int, object, object)
+    failed = Signal(str, str, int, object, object)
+    cancelled = Signal(str, str, int, object)
+    finished = Signal()
+
+    def __init__(
+        self,
+        job_id: str,
+        document: ImageDocument,
+        p2_service: Any,
+        cancel_token: _SimpleCancellationToken,
+    ) -> None:
+        super().__init__()
+        self._job_id = job_id
+        self._doc = document
+        self._p2_service = p2_service
+        self._cancel_token = cancel_token
+
+    def _execute(self) -> Any:
+        raise NotImplementedError
+
+    @Slot()
+    def run(self) -> None:
+        doc_id = self._doc.document_id
+        doc_version = self._doc.version
+        try:
+            self._cancel_token.raise_if_cancelled()
+            result = self._execute()
+            self._cancel_token.raise_if_cancelled()
+        except JobCancelledError:
+            self.cancelled.emit(self._job_id, doc_id, doc_version, self._cancel_token)
+        except Exception as exc:
+            if self._cancel_token.is_cancelled():
+                self.cancelled.emit(
+                    self._job_id, doc_id, doc_version, self._cancel_token
+                )
+            else:
+                self.failed.emit(
+                    self._job_id, doc_id, doc_version, self._cancel_token, exc
+                )
+        else:
+            self.succeeded.emit(
+                self._job_id, doc_id, doc_version, self._cancel_token, result
+            )
+        finally:
+            self.finished.emit()
+
+
+class _TextSegmentWorker(_BaseP2Worker):
+    """Background worker executing local Grounding DINO + SAM 2.1 text segmentation."""
+
+    def __init__(
+        self,
+        job_id: str,
+        document: ImageDocument,
+        p2_service: Any,
+        text_prompt: str,
+        box_threshold: float,
+        cancel_token: _SimpleCancellationToken,
+    ) -> None:
+        super().__init__(job_id, document, p2_service, cancel_token)
+        self._text_prompt = text_prompt
+        self._box_threshold = float(box_threshold)
+
+    def _execute(self) -> tuple[ObjectInstance, ...]:
+        return tuple(
+            self._p2_service.segment_by_text(
+                self._doc,
+                self._text_prompt,
+                box_threshold=self._box_threshold,
+                cancel_token=self._cancel_token,
+            )
+        )
+
+
+class _GeminiAssistWorker(_BaseP2Worker):
+    """Background worker executing opt-in Gemini cloud preview analysis."""
+
+    def __init__(
+        self,
+        job_id: str,
+        document: ImageDocument,
+        p2_service: Any,
+        task_prompt: str,
+        consent: Any,
+        api_key: str,
+        cancel_token: _SimpleCancellationToken,
+    ) -> None:
+        super().__init__(job_id, document, p2_service, cancel_token)
+        self._task_prompt = task_prompt
+        self._consent = consent
+        self._api_key = api_key
+
+    def _execute(self) -> Any:
+        return self._p2_service.assist_with_gemini(
+            self._doc,
+            self._task_prompt,
+            self._consent,
+            api_key=self._api_key or None,
+            cancel_token=self._cancel_token,
+        )
+
+
+class _BoxSegmentWorker(_BaseP2Worker):
+    """Background worker running local SAM 2.1 segmentation on suggested boxes."""
+
+    def __init__(
+        self,
+        job_id: str,
+        document: ImageDocument,
+        p2_service: Any,
+        boxes: Sequence[Any],
+        cancel_token: _SimpleCancellationToken,
+    ) -> None:
+        super().__init__(job_id, document, p2_service, cancel_token)
+        self._boxes = tuple(boxes)
+
+    def _execute(self) -> tuple[ObjectInstance, ...]:
+        return tuple(
+            self._p2_service.segment_from_boxes(
+                self._doc,
+                self._boxes,
+                cancel_token=self._cancel_token,
+            )
+        )
+
+
 def _resolve_symbol(module_candidates: tuple[str, ...], symbol_name: str) -> Any:
     """Lazily resolve a class/symbol across candidate module paths."""
     for mod_name in module_candidates:
@@ -343,6 +473,15 @@ class MainWindow(QMainWindow):
     batch_item_updated = Signal(object)
     batch_finished = Signal(object)
     batch_failed = Signal(object)
+    text_segment_finished = Signal(object)
+    text_segment_failed = Signal(object)
+    text_segment_cancelled = Signal()
+    gemini_assist_finished = Signal(object)
+    gemini_assist_failed = Signal(object)
+    gemini_assist_cancelled = Signal()
+    box_segment_finished = Signal(object)
+    box_segment_failed = Signal(object)
+    box_segment_cancelled = Signal()
 
     def __init__(
         self,
@@ -353,6 +492,7 @@ class MainWindow(QMainWindow):
         prompt_predictor: Callable[..., ObjectInstance] | None = None,
         parent: QWidget | None = None,
         batch_service: BatchService | None = None,
+        p2_service: Any = None,
     ) -> None:
         super().__init__(parent)
         if loader is None or exporter is None:
@@ -369,6 +509,7 @@ class MainWindow(QMainWindow):
         self._segmenter: Segmenter | None = segmenter
         self._prompt_predictor: Callable[..., ObjectInstance] | None = prompt_predictor
         self._batch_service: BatchService | None = batch_service
+        self._p2_service: Any = p2_service
         self._registry: Any = None
 
         self._document: ImageDocument | None = None
@@ -407,6 +548,11 @@ class MainWindow(QMainWindow):
         self._active_batch_run_id: str | None = None
         self._active_batch_token: BatchCancellationToken | None = None
         self._last_batch_summary: BatchSummary | None = None
+
+        # M8 Optional P2 state (lazy dialog & service)
+        self._optional_p2_dialog: Any = None
+        self._active_p2_job_id: str | None = None
+        self._active_p2_token: _SimpleCancellationToken | None = None
 
         self.setWindowTitle("bgtool — 智慧圖片去背與精確裁切工具")
         self.resize(1360, 860)
@@ -448,6 +594,7 @@ class MainWindow(QMainWindow):
         self.run_seg_action.setEnabled(False)
         self.cancel_seg_action = QAction("取消去背", self)
         self.cancel_seg_action.setEnabled(False)
+        self.optional_p2_action = QAction("文字／雲端輔助 (P2)", self)
 
         self.export_action = QAction("匯出 PNG", self)
         self.export_action.setEnabled(False)
@@ -483,6 +630,7 @@ class MainWindow(QMainWindow):
         toolbar.addSeparator()
         toolbar.addAction(self.run_seg_action)
         toolbar.addAction(self.cancel_seg_action)
+        toolbar.addAction(self.optional_p2_action)
         toolbar.addSeparator()
         toolbar.addAction(self.export_action)
 
@@ -555,6 +703,7 @@ class MainWindow(QMainWindow):
         self.zoom_out_action.triggered.connect(self._zoom_out_active)
         self.run_seg_action.triggered.connect(self.run_segmentation)
         self.cancel_seg_action.triggered.connect(self.cancel_segmentation)
+        self.optional_p2_action.triggered.connect(self.open_optional_p2_dialog)
         self.undo_action.triggered.connect(self.undo)
         self.redo_action.triggered.connect(self.redo)
         self.export_action.triggered.connect(lambda: self.export_image())
@@ -1062,12 +1211,32 @@ class MainWindow(QMainWindow):
         if hasattr(sam2_adapter, "info"):
             registry.register_adapter(sam2_adapter)
 
+        from bgtool.models.grounding_dino_adapter import GroundingDinoAdapter
+
+        registry.register_adapter(GroundingDinoAdapter(cache_manager=cache_manager))
+
         return registry
 
     def _ensure_prompt_registry(self) -> Any:
         if self._registry is None:
             self._registry = self._build_default_registry()
         return self._registry
+
+    def _ensure_p2_service(self) -> Any:
+        """Lazily construct OptionalP2Service with default-disabled Gemini adapter."""
+        if self._p2_service is None:
+            from bgtool.models.gemini_helper import (
+                GeminiAssistantAdapter,
+                GeminiConfig,
+            )
+            from bgtool.services.optional_p2_service import OptionalP2Service
+
+            registry = self._ensure_prompt_registry()
+            self._p2_service = OptionalP2Service(
+                registry=registry,
+                gemini_adapter=GeminiAssistantAdapter(GeminiConfig(enabled=False)),
+            )
+        return self._p2_service
 
     def _ensure_segmentation_engine(self) -> tuple[BackgroundAnalyzer, Segmenter]:
         """Lazily instantiate default analyzer, model registry, and hybrid segmenter."""
@@ -1359,6 +1528,458 @@ class MainWindow(QMainWindow):
             self.load_image(path)
 
     # ------------------------------------------------------------------
+    # Optional P2 Dialog & Workers (Local Text Detection & Gemini Assist)
+    # ------------------------------------------------------------------
+
+    def open_optional_p2_dialog(self) -> Any:
+        """Lazily create and show OptionalP2Dialog synced to the active document."""
+        if self._optional_p2_dialog is None:
+            from bgtool.gui.optional_p2_dialog import OptionalP2Dialog
+
+            dialog = OptionalP2Dialog(document=self._document, parent=self)
+            dialog.local_text_segment_requested.connect(self.run_text_segmentation)
+            dialog.gemini_assist_requested.connect(
+                self._on_dialog_gemini_assist_requested
+            )
+            dialog.gemini_apply_boxes_requested.connect(self.run_box_segmentation)
+            self._optional_p2_dialog = dialog
+        else:
+            self._optional_p2_dialog.set_document(self._document)
+        self._optional_p2_dialog.show()
+        self._optional_p2_dialog.raise_()
+        self._optional_p2_dialog.activateWindow()
+        return self._optional_p2_dialog
+
+    def _on_dialog_gemini_assist_requested(
+        self, task_prompt: str, consent: Any, api_key: str
+    ) -> None:
+        dialog = self._optional_p2_dialog
+        if dialog is None or not dialog.enable_gemini_checkbox.isChecked():
+            return
+        try:
+            p2_service = self._ensure_p2_service()
+        except Exception as exc:
+            QMessageBox.warning(self, "雲端輔助初始化失敗", str(exc))
+            self.status_msg_label.setText(f"雲端輔助初始化失敗：{exc}")
+            self.gemini_assist_failed.emit(exc)
+            return
+
+        adapter = getattr(p2_service, "gemini_adapter", None)
+        if adapter is not None and hasattr(adapter, "set_config") and hasattr(adapter, "config"):
+            adapter.set_config(dataclasses.replace(adapter.config, enabled=True))
+
+        self.run_gemini_assist(task_prompt, consent, api_key=api_key)
+
+    def _launch_p2_worker(
+        self,
+        worker: _BaseP2Worker,
+        *,
+        on_succeeded: Any,
+        on_failed: Any,
+        on_cancelled: Any,
+    ) -> None:
+        thread = QThread(self)
+        worker.moveToThread(thread)
+
+        pair = (thread, worker)
+        self._active_workers.append(pair)
+
+        thread.started.connect(worker.run)
+        worker.succeeded.connect(on_succeeded)
+        worker.failed.connect(on_failed)
+        worker.cancelled.connect(on_cancelled)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(lambda: self._cleanup_worker(pair))
+        thread.finished.connect(thread.deleteLater)
+        thread.start()
+
+    def _is_active_p2_job(
+        self,
+        job_id: str,
+        doc_id: str,
+        doc_version: int,
+        token: _SimpleCancellationToken,
+        *,
+        check_cancelled: bool = True,
+    ) -> bool:
+        if check_cancelled and token.is_cancelled():
+            return False
+        return (
+            job_id == self._active_p2_job_id
+            and self._document is not None
+            and self._document.document_id == doc_id
+            and self._document.version == doc_version
+        )
+
+    def _merge_p2_instances(
+        self, instances: Sequence[ObjectInstance], id_prefix: str
+    ) -> tuple[ObjectInstance, ...]:
+        existing_ids = {inst.instance_id for inst in self._instances}
+        added: list[ObjectInstance] = []
+        for inst in instances:
+            new_inst = inst
+            if not new_inst.instance_id or new_inst.instance_id in existing_ids:
+                idx = 1
+                while f"{id_prefix}_{idx:02d}" in existing_ids:
+                    idx += 1
+                new_inst = dataclasses.replace(
+                    new_inst,
+                    instance_id=f"{id_prefix}_{idx:02d}",
+                )
+            existing_ids.add(new_inst.instance_id)
+            self._instances = self._instance_service.add_instance(
+                self._instances, new_inst
+            )
+            self._edit_history.ensure_target(
+                new_inst.instance_id, new_inst.mask.data, EditTargetType.INSTANCE
+            )
+            added.append(new_inst)
+
+        if added:
+            self._active_instance_id = added[0].instance_id
+            self._refresh_instances_and_preview()
+            self._refresh_brush_panel()
+        return tuple(added)
+
+    def run_text_segmentation(
+        self, prompt: str, box_threshold: float = 0.30
+    ) -> str | None:
+        """Run local Grounding DINO + SAM 2.1 text segmentation on a worker thread."""
+        if self._document is None:
+            self.status_msg_label.setText("文字分割失敗：尚未載入圖片")
+            return None
+        cleaned = prompt.strip()
+        if not cleaned:
+            self.status_msg_label.setText("文字分割失敗：請輸入文字提示")
+            return None
+
+        try:
+            p2_service = self._ensure_p2_service()
+        except Exception as exc:
+            QMessageBox.warning(self, "P2 服務初始化失敗", str(exc))
+            self.status_msg_label.setText(f"P2 服務初始化失敗：{exc}")
+            self.text_segment_failed.emit(exc)
+            return None
+
+        if self._active_p2_token is not None:
+            self._active_p2_token.cancel()
+
+        doc = self._document
+        job_id = str(uuid.uuid4())
+        token = _SimpleCancellationToken()
+        self._active_p2_job_id = job_id
+        self._active_p2_token = token
+
+        if self._optional_p2_dialog is not None:
+            self._optional_p2_dialog.set_running(True)
+        self.status_msg_label.setText(f"本地文字偵測與分割中：{cleaned}...")
+
+        worker = _TextSegmentWorker(
+            job_id=job_id,
+            document=doc,
+            p2_service=p2_service,
+            text_prompt=cleaned,
+            box_threshold=box_threshold,
+            cancel_token=token,
+        )
+        self._launch_p2_worker(
+            worker,
+            on_succeeded=self._on_text_segment_succeeded,
+            on_failed=self._on_text_segment_failed,
+            on_cancelled=self._on_text_segment_cancelled,
+        )
+        return job_id
+
+    def run_gemini_assist(
+        self, task_prompt: str, consent: Any, api_key: str = ""
+    ) -> str | None:
+        """Run opt-in Gemini cloud preview analysis off the UI thread."""
+        if self._document is None:
+            self.status_msg_label.setText("雲端輔助失敗：尚未載入圖片")
+            return None
+
+        try:
+            p2_service = self._ensure_p2_service()
+        except Exception as exc:
+            QMessageBox.warning(self, "雲端輔助初始化失敗", str(exc))
+            self.status_msg_label.setText(f"雲端輔助初始化失敗：{exc}")
+            self.gemini_assist_failed.emit(exc)
+            return None
+
+        if self._active_p2_token is not None:
+            self._active_p2_token.cancel()
+
+        doc = self._document
+        job_id = str(uuid.uuid4())
+        token = _SimpleCancellationToken()
+        self._active_p2_job_id = job_id
+        self._active_p2_token = token
+
+        if self._optional_p2_dialog is not None:
+            self._optional_p2_dialog.set_running(True)
+        self.status_msg_label.setText("Gemini 雲端輔助分析中...")
+
+        worker = _GeminiAssistWorker(
+            job_id=job_id,
+            document=doc,
+            p2_service=p2_service,
+            task_prompt=task_prompt,
+            consent=consent,
+            api_key=api_key,
+            cancel_token=token,
+        )
+        self._launch_p2_worker(
+            worker,
+            on_succeeded=self._on_gemini_assist_succeeded,
+            on_failed=self._on_gemini_assist_failed,
+            on_cancelled=self._on_gemini_assist_cancelled,
+        )
+        return job_id
+
+    def run_box_segmentation(self, boxes: Sequence[Any]) -> str | None:
+        """Run local SAM 2.1 segmentation on Gemini-suggested boxes off the UI thread."""
+        if self._document is None:
+            self.status_msg_label.setText("邊界框分割失敗：尚未載入圖片")
+            return None
+        if not boxes:
+            self.status_msg_label.setText("沒有可分割的建議邊界框")
+            return None
+
+        try:
+            p2_service = self._ensure_p2_service()
+        except Exception as exc:
+            QMessageBox.warning(self, "P2 服務初始化失敗", str(exc))
+            self.status_msg_label.setText(f"P2 服務初始化失敗：{exc}")
+            self.box_segment_failed.emit(exc)
+            return None
+
+        if self._active_p2_token is not None:
+            self._active_p2_token.cancel()
+
+        doc = self._document
+        job_id = str(uuid.uuid4())
+        token = _SimpleCancellationToken()
+        self._active_p2_job_id = job_id
+        self._active_p2_token = token
+
+        if self._optional_p2_dialog is not None:
+            self._optional_p2_dialog.set_running(True)
+        self.status_msg_label.setText("正在以建議邊界框執行本地 SAM 2 分割...")
+
+        worker = _BoxSegmentWorker(
+            job_id=job_id,
+            document=doc,
+            p2_service=p2_service,
+            boxes=boxes,
+            cancel_token=token,
+        )
+        self._launch_p2_worker(
+            worker,
+            on_succeeded=self._on_box_segment_succeeded,
+            on_failed=self._on_box_segment_failed,
+            on_cancelled=self._on_box_segment_cancelled,
+        )
+        return job_id
+
+    @Slot(str, str, int, object, object)
+    def _on_text_segment_succeeded(
+        self,
+        job_id: str,
+        doc_id: str,
+        doc_version: int,
+        token: _SimpleCancellationToken,
+        instances: tuple[ObjectInstance, ...],
+    ) -> None:
+        if not self._is_active_p2_job(job_id, doc_id, doc_version, token):
+            return
+        self._active_p2_job_id = None
+        self._active_p2_token = None
+        if self._optional_p2_dialog is not None:
+            self._optional_p2_dialog.set_running(False)
+
+        added = self._merge_p2_instances(instances, "obj_text")
+        msg = (
+            f"本地文字偵測分割完成：新增 {len(added)} 個物件"
+            if added
+            else "本地文字偵測完成：未偵測到符合提示的物件"
+        )
+        self.status_msg_label.setText(msg)
+        if self._optional_p2_dialog is not None:
+            self._optional_p2_dialog.set_status(msg)
+        self.text_segment_finished.emit(added)
+
+    @Slot(str, str, int, object, object)
+    def _on_text_segment_failed(
+        self,
+        job_id: str,
+        doc_id: str,
+        doc_version: int,
+        token: _SimpleCancellationToken,
+        exc: Exception,
+    ) -> None:
+        if not self._is_active_p2_job(job_id, doc_id, doc_version, token):
+            return
+        self._active_p2_job_id = None
+        self._active_p2_token = None
+        if self._optional_p2_dialog is not None:
+            self._optional_p2_dialog.set_running(False)
+            self._optional_p2_dialog.set_status(f"文字偵測分割失敗：{exc}")
+        QMessageBox.warning(self, "文字偵測分割失敗", str(exc))
+        self.status_msg_label.setText(f"文字偵測分割失敗：{exc}")
+        self.text_segment_failed.emit(exc)
+
+    @Slot(str, str, int, object)
+    def _on_text_segment_cancelled(
+        self,
+        job_id: str,
+        doc_id: str,
+        doc_version: int,
+        token: _SimpleCancellationToken,
+    ) -> None:
+        if not self._is_active_p2_job(
+            job_id, doc_id, doc_version, token, check_cancelled=False
+        ):
+            return
+        self._active_p2_job_id = None
+        self._active_p2_token = None
+        if self._optional_p2_dialog is not None:
+            self._optional_p2_dialog.set_running(False)
+            self._optional_p2_dialog.set_status("文字偵測分割已取消")
+        self.status_msg_label.setText("文字偵測分割已取消")
+        self.text_segment_cancelled.emit()
+
+    @Slot(str, str, int, object, object)
+    def _on_gemini_assist_succeeded(
+        self,
+        job_id: str,
+        doc_id: str,
+        doc_version: int,
+        token: _SimpleCancellationToken,
+        result: Any,
+    ) -> None:
+        if not self._is_active_p2_job(job_id, doc_id, doc_version, token):
+            return
+        self._active_p2_job_id = None
+        self._active_p2_token = None
+        if self._optional_p2_dialog is not None:
+            self._optional_p2_dialog.set_running(False)
+            self._optional_p2_dialog.show_gemini_result(result)
+        scene = getattr(result, "scene_type", None) or "未提供"
+        box_count = len(getattr(result, "suggested_boxes", ()))
+        self.status_msg_label.setText(
+            f"Gemini 雲端輔助完成（場景：{scene}，建議框 {box_count} 個；原圖未更動）"
+        )
+        self.gemini_assist_finished.emit(result)
+
+    @Slot(str, str, int, object, object)
+    def _on_gemini_assist_failed(
+        self,
+        job_id: str,
+        doc_id: str,
+        doc_version: int,
+        token: _SimpleCancellationToken,
+        exc: Exception,
+    ) -> None:
+        if not self._is_active_p2_job(job_id, doc_id, doc_version, token):
+            return
+        self._active_p2_job_id = None
+        self._active_p2_token = None
+        if self._optional_p2_dialog is not None:
+            self._optional_p2_dialog.set_running(False)
+            self._optional_p2_dialog.set_status(f"Gemini 雲端輔助失敗：{exc}")
+        QMessageBox.warning(self, "Gemini 雲端輔助失敗", str(exc))
+        self.status_msg_label.setText(f"Gemini 雲端輔助失敗：{exc}")
+        self.gemini_assist_failed.emit(exc)
+
+    @Slot(str, str, int, object)
+    def _on_gemini_assist_cancelled(
+        self,
+        job_id: str,
+        doc_id: str,
+        doc_version: int,
+        token: _SimpleCancellationToken,
+    ) -> None:
+        if not self._is_active_p2_job(
+            job_id, doc_id, doc_version, token, check_cancelled=False
+        ):
+            return
+        self._active_p2_job_id = None
+        self._active_p2_token = None
+        if self._optional_p2_dialog is not None:
+            self._optional_p2_dialog.set_running(False)
+            self._optional_p2_dialog.set_status("Gemini 雲端輔助已取消")
+        self.status_msg_label.setText("Gemini 雲端輔助已取消")
+        self.gemini_assist_cancelled.emit()
+
+    @Slot(str, str, int, object, object)
+    def _on_box_segment_succeeded(
+        self,
+        job_id: str,
+        doc_id: str,
+        doc_version: int,
+        token: _SimpleCancellationToken,
+        instances: tuple[ObjectInstance, ...],
+    ) -> None:
+        if not self._is_active_p2_job(job_id, doc_id, doc_version, token):
+            return
+        self._active_p2_job_id = None
+        self._active_p2_token = None
+        if self._optional_p2_dialog is not None:
+            self._optional_p2_dialog.set_running(False)
+
+        added = self._merge_p2_instances(instances, "obj_gemini")
+        msg = (
+            f"建議邊界框本地 SAM 2 分割完成：新增 {len(added)} 個物件"
+            if added
+            else "建議邊界框分割完成：未產生有效物件"
+        )
+        self.status_msg_label.setText(msg)
+        if self._optional_p2_dialog is not None:
+            self._optional_p2_dialog.set_status(msg)
+        self.box_segment_finished.emit(added)
+
+    @Slot(str, str, int, object, object)
+    def _on_box_segment_failed(
+        self,
+        job_id: str,
+        doc_id: str,
+        doc_version: int,
+        token: _SimpleCancellationToken,
+        exc: Exception,
+    ) -> None:
+        if not self._is_active_p2_job(job_id, doc_id, doc_version, token):
+            return
+        self._active_p2_job_id = None
+        self._active_p2_token = None
+        if self._optional_p2_dialog is not None:
+            self._optional_p2_dialog.set_running(False)
+            self._optional_p2_dialog.set_status(f"建議邊界框分割失敗：{exc}")
+        QMessageBox.warning(self, "建議邊界框分割失敗", str(exc))
+        self.status_msg_label.setText(f"建議邊界框分割失敗：{exc}")
+        self.box_segment_failed.emit(exc)
+
+    @Slot(str, str, int, object)
+    def _on_box_segment_cancelled(
+        self,
+        job_id: str,
+        doc_id: str,
+        doc_version: int,
+        token: _SimpleCancellationToken,
+    ) -> None:
+        if not self._is_active_p2_job(
+            job_id, doc_id, doc_version, token, check_cancelled=False
+        ):
+            return
+        self._active_p2_job_id = None
+        self._active_p2_token = None
+        if self._optional_p2_dialog is not None:
+            self._optional_p2_dialog.set_running(False)
+            self._optional_p2_dialog.set_status("建議邊界框分割已取消")
+        self.status_msg_label.setText("建議邊界框分割已取消")
+        self.box_segment_cancelled.emit()
+
+    # ------------------------------------------------------------------
     # Slots & View Helpers
     # ------------------------------------------------------------------
 
@@ -1372,10 +1993,14 @@ class MainWindow(QMainWindow):
             self._active_seg_token.cancel()
         if self._active_prompt_token is not None:
             self._active_prompt_token.cancel()
+        if self._active_p2_token is not None:
+            self._active_p2_token.cancel()
         self._active_seg_job_id = None
         self._active_seg_token = None
         self._active_prompt_job_id = None
         self._active_prompt_token = None
+        self._active_p2_job_id = None
+        self._active_p2_token = None
 
         self._segmentation_result = None
         self._instances = ()
@@ -1402,6 +2027,9 @@ class MainWindow(QMainWindow):
         self.object_list_panel.set_instances(document, (), active_id=None)
         self.object_list_panel.set_prompt_summary((), None)
         self.object_list_panel.set_prompt_running(False)
+        if self._optional_p2_dialog is not None:
+            self._optional_p2_dialog.set_document(document)
+            self._optional_p2_dialog.set_running(False)
         self._refresh_brush_panel()
 
         self.run_seg_action.setEnabled(True)
@@ -2243,6 +2871,8 @@ class MainWindow(QMainWindow):
             self._active_prompt_token.cancel()
         if self._active_batch_token is not None:
             self._active_batch_token.cancel()
+        if self._active_p2_token is not None:
+            self._active_p2_token.cancel()
         for thread, _worker in list(self._active_workers):
             thread.quit()
             thread.wait(3000)

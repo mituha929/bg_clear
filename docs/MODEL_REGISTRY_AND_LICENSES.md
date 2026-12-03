@@ -30,8 +30,8 @@
 | `ZhengPeng7/BiRefNet-matting` | P1 高品質必要 | 本地已審查定義 + `safetensors==0.8.0` + `torch==2.6.0+cu124` | https://huggingface.co/ZhengPeng7/BiRefNet-matting | `eccde0a8cbdce7ac5fecfeb06340fe7b949e85d9` | `model.safetensors`: `884,878,856` bytes <br> SHA-256: `a9875de5b1e6c8eb5fdaa8c727a82927ce442cdc87ba3abee6a77e6fa46c25bb` | MIT | **PASS（安全審查 + CPU FP32 smoke test 完成）** |
 | `ZhengPeng7/BiRefNet_HR-matting` | 選用 | PyTorch 獨立 adapter | https://huggingface.co/ZhengPeng7/BiRefNet_HR-matting | M4 依資源實測決定 | M4 記錄 | MIT | 選用（待 M4） |
 | `sam2.1_hiera_tiny` | P0/P1 多物件必要 | `SAM-2==1.0`（`SAM2_BUILD_CUDA=0`）+ `torch==2.6.0+cu124` | https://github.com/facebookresearch/sam2 | `sam2` commit `2b90b9f5ceec907a1c18123530e92e794ad901a4` <br> `configs/sam2.1/sam2.1_hiera_t.yaml` | `sam2.1_hiera_tiny.pt`: `156,008,466` bytes <br> SHA-256: `7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69` | Apache 2.0 | **PASS（CPU FP32 點/框/自動遮罩 smoke test 完成）** |
-| `Grounding DINO` | P2 選用（M8） | `transformers==5.25.0`（`AutoModelForZeroShotObjectDetection`） | https://github.com/IDEA-Research/GroundingDINO | M8 鎖定 | M8 記錄 | Apache 2.0 | 介面類別可正常匯入；M8 選用 |
-| `Gemini API` | P2 選用（M8） | `google-genai==3.6.1` | https://ai.google.dev/gemini-api/docs/image-understanding | 需使用者同意與 API Key | 雲端 API | 商業 API 條款 | SDK 可正常匯入；預設關閉，M8 選用 |
+| `Grounding DINO` | P2 選用（M8） | `transformers==5.25.0`（`AutoModelForZeroShotObjectDetection`，本地離線無 `trust_remote_code`） | https://huggingface.co/IDEA-Research/grounding-dino-tiny <br> https://github.com/IDEA-Research/GroundingDINO | `a2bb814dd30d776dcf7e30523b00659f4f141c71` | `model.safetensors`: `689,359,096` bytes <br> SHA-256: `1a2412ef99bd74bcd3c2a246fa1e48581f8889a1300c9051974741314fc042f3` | Apache 2.0 | **PASS（M8 離線 CPU FP32 子行程 + SAM 2.1 串接實測完成）** |
+| `Gemini API` | P2 選用（M8） | `google-genai==3.6.1` | https://ai.google.dev/gemini-api/docs/image-understanding | 使用者執行期金鑰 + 當次同意 | 雲端 API（預設嚴格關閉） | 商業 API 條款 | **PASS（M8 `T28` 預設關閉、上傳同意確認與金鑰遮罩防護欄驗證完成）** |
 
 ---
 
