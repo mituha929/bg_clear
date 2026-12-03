@@ -11,7 +11,7 @@ from typing import Any, Callable
 
 import numpy as np
 from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
-from PySide6.QtGui import QAction, QCloseEvent, QColor
+from PySide6.QtGui import QAction, QCloseEvent, QColor, QKeySequence
 from PySide6.QtWidgets import (
     QColorDialog,
     QComboBox,
@@ -29,6 +29,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from bgtool.core.brush import (
+    BrushMode,
+    BrushStroke,
+    apply_brush_dab,
+    apply_brush_stroke,
+)
 from bgtool.core.contracts import (
     BackgroundAnalyzer,
     BgToolError,
@@ -50,11 +56,22 @@ from bgtool.core.contracts import (
     UnsupportedFormatError,
     UnsupportedFormatPolicy,
 )
-from bgtool.core.instances import DefaultInstanceService, detect_instance_overlaps
+from bgtool.core.instances import (
+    DefaultInstanceService,
+    compute_bbox_from_alpha,
+    detect_instance_overlaps,
+)
+from bgtool.gui.brush_panel import BrushPanel
 from bgtool.gui.crop_panel import CropPanel
 from bgtool.gui.image_canvas import ImageCanvas, PreviewBackground
 from bgtool.gui.object_list_panel import ObjectListPanel
 from bgtool.gui.segmentation_panel import SegmentationPanel
+from bgtool.services.edit_history import (
+    COMPOSITE_TARGET_ID,
+    EditCommand,
+    EditHistoryService,
+    EditTargetType,
+)
 
 
 class _SimpleCancellationToken:
@@ -309,6 +326,15 @@ class MainWindow(QMainWindow):
         self._active_prompt_token: _SimpleCancellationToken | None = None
         self._last_manifest_path: Path | None = None
 
+        # M6 Manual brush & edit history state
+        self._edit_history = EditHistoryService()
+        self._brush_target_id: str = COMPOSITE_TARGET_ID
+        self._live_stroke_mask: np.ndarray | None = None
+        self._live_stroke_before: np.ndarray | None = None
+        self._live_stroke_mode: BrushMode | None = None
+        self._pending_preserve_manual_edits: bool = False
+        self._syncing_interaction_mode: bool = False
+
         self.setWindowTitle("bgtool — 智慧圖片去背與精確裁切工具")
         self.resize(1360, 860)
 
@@ -352,7 +378,18 @@ class MainWindow(QMainWindow):
         self.export_action = QAction("匯出 PNG", self)
         self.export_action.setEnabled(False)
 
+        self.undo_action = QAction("復原", self)
+        self.undo_action.setShortcut(QKeySequence.StandardKey.Undo)
+        self.undo_action.setEnabled(False)
+
+        self.redo_action = QAction("重做", self)
+        self.redo_action.setShortcut(QKeySequence.StandardKey.Redo)
+        self.redo_action.setEnabled(False)
+
         toolbar.addAction(self.open_action)
+        toolbar.addSeparator()
+        toolbar.addAction(self.undo_action)
+        toolbar.addAction(self.redo_action)
         toolbar.addSeparator()
         toolbar.addAction(self.fit_action)
         toolbar.addAction(self.actual_size_action)
@@ -390,9 +427,11 @@ class MainWindow(QMainWindow):
         self.side_tabs = QTabWidget(container)
         self.segmentation_panel = SegmentationPanel(self.side_tabs)
         self.object_list_panel = ObjectListPanel(self.side_tabs)
+        self.brush_panel = BrushPanel(self.side_tabs)
         self.crop_panel = CropPanel(self.side_tabs)
         self.side_tabs.addTab(self.segmentation_panel, "智慧去背")
         self.side_tabs.addTab(self.object_list_panel, "多物件管理")
+        self.side_tabs.addTab(self.brush_panel, "手動修正")
         self.side_tabs.addTab(self.crop_panel, "精確裁切")
         layout.addWidget(self.side_tabs)
 
@@ -438,6 +477,8 @@ class MainWindow(QMainWindow):
         self.zoom_out_action.triggered.connect(self._zoom_out_active)
         self.run_seg_action.triggered.connect(self.run_segmentation)
         self.cancel_seg_action.triggered.connect(self.cancel_segmentation)
+        self.undo_action.triggered.connect(self.undo)
+        self.redo_action.triggered.connect(self.redo)
         self.export_action.triggered.connect(lambda: self.export_image())
 
         self.bg_combo.currentIndexChanged.connect(self._on_bg_combo_changed)
@@ -448,6 +489,9 @@ class MainWindow(QMainWindow):
             canvas.hover_left.connect(self._on_hover_left)
             canvas.prompt_point_clicked.connect(self._on_prompt_point_clicked)
             canvas.prompt_box_drawn.connect(self._on_prompt_box_drawn)
+            canvas.brush_stroke_started.connect(self._on_brush_stroke_started)
+            canvas.brush_stroke_moved.connect(self._on_brush_stroke_moved)
+            canvas.brush_stroke_finished.connect(self._on_brush_stroke_finished)
 
         self.canvas.crop_rect_changed.connect(self._on_left_canvas_crop_changed)
         self.result_canvas.crop_rect_changed.connect(self._on_right_canvas_crop_changed)
@@ -485,6 +529,14 @@ class MainWindow(QMainWindow):
         self.object_list_panel.output_options_changed.connect(
             self._refresh_instances_and_preview
         )
+
+        # Manual brush panel wiring
+        self.brush_panel.brush_mode_changed.connect(self._on_brush_mode_changed)
+        self.brush_panel.brush_radius_changed.connect(self._on_brush_radius_changed)
+        self.brush_panel.brush_target_changed.connect(self._on_brush_target_changed)
+        self.brush_panel.undo_requested.connect(self.undo)
+        self.brush_panel.redo_requested.connect(self.redo)
+        self.brush_panel.reset_target_requested.connect(self.reset_current_brush_target)
 
     # ------------------------------------------------------------------
     # Public API
@@ -571,9 +623,19 @@ class MainWindow(QMainWindow):
             self.status_msg_label.setText("去背失敗：尚未載入圖片")
             return None
 
+        if self._edit_history.has_manual_edits():
+            choice = self._confirm_rerun_with_manual_edits()
+            if choice == "cancel":
+                self.status_msg_label.setText("已取消重跑去背（保留目前手動修改）")
+                return None
+            self._pending_preserve_manual_edits = choice == "preserve"
+        else:
+            self._pending_preserve_manual_edits = False
+
         try:
             analyzer, segmenter = self._ensure_segmentation_engine()
         except Exception as exc:
+            self._pending_preserve_manual_edits = False
             QMessageBox.warning(self, "去背引擎初始化失敗", str(exc))
             self.status_msg_label.setText(f"去背引擎初始化失敗：{exc}")
             self.segmentation_failed.emit(exc)
@@ -720,6 +782,59 @@ class MainWindow(QMainWindow):
         self._prompt_box = None
         self._sync_prompt_ui()
 
+    def undo(self) -> EditCommand | None:
+        """Undo the latest manual mask edit command."""
+        cmd = self._edit_history.undo()
+        if cmd is None:
+            return None
+        self._sync_state_from_edit_history(cmd.target_id)
+        self.status_msg_label.setText(f"已復原：{cmd.label}")
+        return cmd
+
+    def redo(self) -> EditCommand | None:
+        """Redo the most recently undone manual mask edit command."""
+        cmd = self._edit_history.redo()
+        if cmd is None:
+            return None
+        self._sync_state_from_edit_history(cmd.target_id)
+        self.status_msg_label.setText(f"已重做：{cmd.label}")
+        return cmd
+
+    def reset_current_brush_target(self) -> EditCommand | None:
+        """Reversibly reset the active brush target mask back to its model baseline."""
+        if self._document is None:
+            return None
+        target_id = self._ensure_brush_target_in_history(self._brush_target_id)
+        cmd = self._edit_history.reset_to_base(target_id)
+        if cmd is not None:
+            self._sync_state_from_edit_history(target_id)
+            self.status_msg_label.setText("已重設回模型基準遮罩")
+        return cmd
+
+    def _confirm_rerun_with_manual_edits(self) -> str:
+        """Prompt user when re-running segmentation while manual brush edits exist."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("重跑模型確認")
+        box.setText(
+            "偵測到目前有手動筆刷修改。\n重新執行去背模型時要如何處理既有手動修改？"
+        )
+        preserve_btn = box.addButton(
+            "保留手動修改", QMessageBox.ButtonRole.AcceptRole
+        )
+        clear_btn = box.addButton(
+            "清除並重跑", QMessageBox.ButtonRole.DestructiveRole
+        )
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(preserve_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is preserve_btn:
+            return "preserve"
+        if clicked is clear_btn:
+            return "clear"
+        return "cancel"
+
     def export_image(
         self,
         output_dir: Path | None = None,
@@ -760,19 +875,37 @@ class MainWindow(QMainWindow):
             write_manifest=self.object_list_panel.write_manifest(),
         )
 
-        if self._instances:
+        if not include_mask:
+            mask = None
+            instances: tuple[ObjectInstance, ...] = ()
+        elif self._instances:
             mask = (
                 None
                 if mode == MultiObjectOutputMode.EXPORT_INDIVIDUAL
                 else self._composed_mask
             )
             instances = self._instances
+        elif (
+            self._segmentation_result is None
+            and not self._edit_history.has_manual_edits()
+        ):
+            mask = None
+            instances = ()
         else:
-            mask = (
-                self._segmentation_result.composite_mask
-                if (include_mask and self._segmentation_result is not None)
-                else None
-            )
+            if (
+                self._edit_history.has_target(COMPOSITE_TARGET_ID)
+                and self._edit_history.has_manual_edits(COMPOSITE_TARGET_ID)
+            ):
+                mask = Mask(
+                    data=self._edit_history.get_mask(COMPOSITE_TARGET_ID),
+                    source="manual_edit",
+                )
+            else:
+                mask = (
+                    self._segmentation_result.composite_mask
+                    if self._segmentation_result is not None
+                    else None
+                )
             instances = ()
 
         try:
@@ -899,9 +1032,15 @@ class MainWindow(QMainWindow):
         self._last_manifest_path = None
         self._prompt_points.clear()
         self._prompt_box = None
+        self._live_stroke_mask = None
+        self._live_stroke_before = None
+        self._live_stroke_mode = None
+        self._pending_preserve_manual_edits = False
+        self._brush_target_id = COMPOSITE_TARGET_ID
 
         self._document = document
         self._document_version += 1
+        self._edit_history.reset_for_document(document)
 
         self.canvas.set_document(document)
         self.result_canvas.set_document(document)
@@ -911,6 +1050,7 @@ class MainWindow(QMainWindow):
         self.object_list_panel.set_instances(document, (), active_id=None)
         self.object_list_panel.set_prompt_summary((), None)
         self.object_list_panel.set_prompt_running(False)
+        self._refresh_brush_panel()
 
         self.run_seg_action.setEnabled(True)
         self.cancel_seg_action.setEnabled(False)
@@ -976,11 +1116,42 @@ class MainWindow(QMainWindow):
             self._instances[0].instance_id if self._instances else None
         )
 
+        preserve_edits = self._pending_preserve_manual_edits
+        self._pending_preserve_manual_edits = False
+        self._edit_history.set_base_masks(
+            result.composite_mask.data,
+            self._instances,
+            preserve_manual_edits=preserve_edits,
+        )
+        if preserve_edits and self._instances:
+            synced: list[ObjectInstance] = []
+            for inst in self._instances:
+                if self._edit_history.has_target(inst.instance_id):
+                    edited_alpha = self._edit_history.get_mask(inst.instance_id)
+                    new_bbox = compute_bbox_from_alpha(edited_alpha)
+                    synced.append(
+                        dataclasses.replace(
+                            inst,
+                            mask=Mask(data=edited_alpha, source=inst.source_model),
+                            bbox=new_bbox or inst.bbox,
+                        )
+                    )
+                else:
+                    synced.append(inst)
+            self._instances = detect_instance_overlaps(tuple(synced))
+
+        if (
+            self._brush_target_id != COMPOSITE_TARGET_ID
+            and not self._edit_history.has_target(self._brush_target_id)
+        ):
+            self._brush_target_id = COMPOSITE_TARGET_ID
+
         self.segmentation_panel.set_running(False)
         self.run_seg_action.setEnabled(True)
         self.cancel_seg_action.setEnabled(False)
         self.segmentation_panel.set_result(result)
         self._refresh_instances_and_preview()
+        self._refresh_brush_panel()
 
         review_suffix = "（需人工複核）" if result.needs_review else ""
         self.status_msg_label.setText(
@@ -1076,9 +1247,13 @@ class MainWindow(QMainWindow):
             )
 
         self._instances = self._instance_service.add_instance(self._instances, new_inst)
+        self._edit_history.ensure_target(
+            new_inst.instance_id, new_inst.mask.data, EditTargetType.INSTANCE
+        )
         self._active_instance_id = new_inst.instance_id
         self.clear_prompts()
         self._refresh_instances_and_preview()
+        self._refresh_brush_panel()
 
         self.status_msg_label.setText(f"已新增提示物件：{new_inst.name}")
         self.prompt_finished.emit(new_inst)
@@ -1147,8 +1322,237 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _on_prompt_mode_changed(self, mode: str) -> None:
-        self.canvas.set_interaction_mode(mode)
-        self.result_canvas.set_interaction_mode(mode)
+        if self._syncing_interaction_mode:
+            return
+        self._syncing_interaction_mode = True
+        try:
+            self.canvas.set_interaction_mode(mode)
+            self.result_canvas.set_interaction_mode(mode)
+            if mode in ("prompt_pos", "prompt_neg", "prompt_box"):
+                self.brush_panel.set_brush_mode("crop", emit=False)
+        finally:
+            self._syncing_interaction_mode = False
+
+    @Slot(str)
+    def _on_brush_mode_changed(self, mode: str) -> None:
+        if self._syncing_interaction_mode:
+            return
+        self._syncing_interaction_mode = True
+        try:
+            self.canvas.set_interaction_mode(mode)
+            self.result_canvas.set_interaction_mode(mode)
+            if mode in ("brush_restore", "brush_erase"):
+                self.object_list_panel.set_prompt_mode("crop")
+        finally:
+            self._syncing_interaction_mode = False
+
+    @Slot(float)
+    def _on_brush_radius_changed(self, radius_px: float) -> None:
+        self.canvas.set_brush_preview_radius(radius_px)
+        self.result_canvas.set_brush_preview_radius(radius_px)
+
+    @Slot(str)
+    def _on_brush_target_changed(self, target_id: str) -> None:
+        self._brush_target_id = target_id or COMPOSITE_TARGET_ID
+        self._refresh_brush_panel()
+
+    def _ensure_brush_target_in_history(self, target_id: str) -> str:
+        if self._document is None:
+            return COMPOSITE_TARGET_ID
+
+        if target_id != COMPOSITE_TARGET_ID:
+            match = next(
+                (inst for inst in self._instances if inst.instance_id == target_id),
+                None,
+            )
+            if match is not None:
+                self._edit_history.ensure_target(
+                    match.instance_id, match.mask.data, EditTargetType.INSTANCE
+                )
+                return match.instance_id
+            target_id = COMPOSITE_TARGET_ID
+
+        if self._composed_mask is not None:
+            init_alpha = self._composed_mask.data
+        elif self._segmentation_result is not None:
+            init_alpha = self._segmentation_result.composite_mask.data
+        else:
+            init_alpha = self._document.original_alpha
+        self._edit_history.ensure_target(
+            COMPOSITE_TARGET_ID, init_alpha, EditTargetType.COMPOSITE
+        )
+        return COMPOSITE_TARGET_ID
+
+    @Slot(float, float, str)
+    def _on_brush_stroke_started(self, ix: float, iy: float, mode_str: str) -> None:
+        if self._document is None:
+            return
+        target_id = self._ensure_brush_target_in_history(self._brush_target_id)
+        self._brush_target_id = target_id
+        base_alpha = self._edit_history.get_mask(target_id)
+        self._live_stroke_before = base_alpha
+        brush_mode = (
+            BrushMode.RESTORE if mode_str == "brush_restore" else BrushMode.ERASE
+        )
+        self._live_stroke_mode = brush_mode
+
+        updated, _dirty = apply_brush_dab(
+            base_alpha,
+            self._document.original_alpha,
+            ix,
+            iy,
+            mode=brush_mode,
+            radius=self.brush_panel.brush_radius(),
+            hardness=self.brush_panel.brush_hardness(),
+            strength=self.brush_panel.brush_strength(),
+        )
+        self._live_stroke_mask = updated
+        self._apply_live_target_mask_preview(target_id, updated)
+
+    @Slot(float, float, float, float, str)
+    def _on_brush_stroke_moved(
+        self, prev_ix: float, prev_iy: float, ix: float, iy: float, mode_str: str
+    ) -> None:
+        if self._document is None or self._live_stroke_mask is None:
+            return
+        brush_mode = self._live_stroke_mode or (
+            BrushMode.RESTORE if mode_str == "brush_restore" else BrushMode.ERASE
+        )
+        stroke = BrushStroke(
+            mode=brush_mode,
+            points=((prev_ix, prev_iy), (ix, iy)),
+            radius=self.brush_panel.brush_radius(),
+            hardness=self.brush_panel.brush_hardness(),
+            strength=self.brush_panel.brush_strength(),
+        )
+        updated, _dirty = apply_brush_stroke(
+            self._live_stroke_mask,
+            self._document.original_alpha,
+            stroke,
+        )
+        self._live_stroke_mask = updated
+        self._apply_live_target_mask_preview(self._brush_target_id, updated)
+
+    @Slot(object, str)
+    def _on_brush_stroke_finished(self, points: object, mode_str: str) -> None:
+        del points
+        if self._document is None or self._live_stroke_mask is None:
+            return
+        target_id = self._brush_target_id
+        final_mask = self._live_stroke_mask
+        brush_mode = self._live_stroke_mode or (
+            BrushMode.RESTORE if mode_str == "brush_restore" else BrushMode.ERASE
+        )
+        label = "恢復筆刷" if brush_mode == BrushMode.RESTORE else "擦除筆刷"
+
+        self._live_stroke_mask = None
+        self._live_stroke_before = None
+        self._live_stroke_mode = None
+
+        self._edit_history.record_mask_change(target_id, final_mask, label=label)
+        self._sync_state_from_edit_history(target_id)
+
+    def _apply_live_target_mask_preview(
+        self, target_id: str, live_alpha: np.ndarray
+    ) -> None:
+        if self._document is None:
+            return
+        if target_id == COMPOSITE_TARGET_ID or not self._instances:
+            preview_mask = Mask(data=live_alpha, source="manual_edit_preview")
+        else:
+            temp_instances = tuple(
+                dataclasses.replace(
+                    inst,
+                    mask=Mask(data=live_alpha, source=inst.source_model),
+                )
+                if inst.instance_id == target_id
+                else inst
+                for inst in self._instances
+            )
+            selected_ids = tuple(
+                inst.instance_id for inst in temp_instances if inst.selected
+            )
+            preview_mask = self._instance_service.compose_mask(
+                document=self._document,
+                instances=temp_instances,
+                mode=self.object_list_panel.multi_object_mode(),
+                selected_ids=selected_ids,
+                preserve_original_bg=self.object_list_panel.preserve_original_bg_on_remove(),
+            )
+
+        self._composed_mask = preview_mask
+        self._apply_view_mode(self.segmentation_panel.view_mode())
+
+    def _sync_state_from_edit_history(self, target_id: str) -> None:
+        if self._document is None:
+            return
+
+        if target_id != COMPOSITE_TARGET_ID and self._instances:
+            new_alpha = self._edit_history.get_mask(target_id)
+            new_bbox = compute_bbox_from_alpha(new_alpha)
+            erased_empty = new_bbox is None
+            updated_instances = tuple(
+                dataclasses.replace(
+                    inst,
+                    mask=Mask(data=new_alpha, source=inst.source_model),
+                    bbox=new_bbox if new_bbox is not None else inst.bbox,
+                )
+                if inst.instance_id == target_id
+                else inst
+                for inst in self._instances
+            )
+            self._instances = detect_instance_overlaps(updated_instances)
+            self._refresh_instances_and_preview()
+            if erased_empty:
+                self.status_msg_label.setText(f"提示：物件 {target_id} 遮罩已被完全擦除")
+        else:
+            if self._edit_history.has_target(
+                COMPOSITE_TARGET_ID
+            ) and self._edit_history.has_manual_edits(COMPOSITE_TARGET_ID):
+                self._composed_mask = Mask(
+                    data=self._edit_history.get_mask(COMPOSITE_TARGET_ID),
+                    source="manual_edit",
+                )
+                self._apply_view_mode(self.segmentation_panel.view_mode())
+            elif self._instances:
+                self._refresh_instances_and_preview()
+            else:
+                self._composed_mask = None
+                self._apply_view_mode(self.segmentation_panel.view_mode())
+
+        self._refresh_brush_panel()
+
+    def _refresh_brush_panel(self) -> None:
+        if (
+            self._brush_target_id != COMPOSITE_TARGET_ID
+            and not any(
+                inst.instance_id == self._brush_target_id for inst in self._instances
+            )
+        ):
+            self._brush_target_id = COMPOSITE_TARGET_ID
+
+        self.brush_panel.set_targets(self._instances, self._brush_target_id)
+        can_undo = self._edit_history.can_undo()
+        can_redo = self._edit_history.can_redo()
+        undo_count = self._edit_history.undo_count()
+
+        has_target_edits = (
+            self._edit_history.has_manual_edits(self._brush_target_id)
+            if self._edit_history.has_target(self._brush_target_id)
+            else False
+        )
+        has_any_edits = self._edit_history.has_manual_edits()
+        target_label = self.brush_panel.target_combo.currentText() or "綜合遮罩"
+
+        self.brush_panel.set_history_state(
+            can_undo=can_undo,
+            can_redo=can_redo,
+            undo_count=undo_count,
+            has_edits=has_target_edits or has_any_edits,
+            target_label=target_label,
+        )
+        self.undo_action.setEnabled(can_undo)
+        self.redo_action.setEnabled(can_redo)
 
     def _sync_prompt_ui(self) -> None:
         self.canvas.set_prompt_markers(self._prompt_points, self._prompt_box)
@@ -1296,7 +1700,16 @@ class MainWindow(QMainWindow):
         )
 
         overlap_warnings: tuple[DiagnosticWarning, ...] = ()
-        if self._document is not None and self._instances:
+        has_manual_composite = (
+            self._edit_history.has_target(COMPOSITE_TARGET_ID)
+            and self._edit_history.has_manual_edits(COMPOSITE_TARGET_ID)
+        )
+        if has_manual_composite:
+            self._composed_mask = Mask(
+                data=self._edit_history.get_mask(COMPOSITE_TARGET_ID),
+                source="manual_edit",
+            )
+        elif self._document is not None and self._instances:
             selected_ids = tuple(
                 inst.instance_id for inst in self._instances if inst.selected
             )
@@ -1314,6 +1727,7 @@ class MainWindow(QMainWindow):
             self._composed_mask = None
 
         self._apply_view_mode(self.segmentation_panel.view_mode())
+        self._refresh_brush_panel()
 
         if overlap_warnings:
             msgs = "; ".join(w.message for w in overlap_warnings)

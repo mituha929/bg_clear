@@ -5,6 +5,12 @@ from bgtool.core.analysis import (
     compute_delta_e76,
     rgb_to_cie_lab,
 )
+from bgtool.core.brush import (
+    BrushMode,
+    BrushStroke,
+    apply_brush_dab,
+    apply_brush_stroke,
+)
 from bgtool.core.hybrid_segmenter import (
     SmartHybridSegmenter,
     compute_mask_agreement,
@@ -22,11 +28,15 @@ from bgtool.core.matting import (
 from bgtool.core.segmentation import TraditionalSolidSegmenter
 
 __all__ = [
+    "BrushMode",
+    "BrushStroke",
     "DefaultInstanceService",
     "LabBackgroundAnalyzer",
     "LocalEdgeMattingRefiner",
     "SmartHybridSegmenter",
     "TraditionalSolidSegmenter",
+    "apply_brush_dab",
+    "apply_brush_stroke",
     "compute_bbox_from_alpha",
     "compute_delta_e76",
     "compute_local_edge_band",

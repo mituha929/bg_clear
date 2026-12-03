@@ -211,10 +211,20 @@ class ImageCanvas(QWidget):
     viewport_changed = Signal()
     prompt_point_clicked = Signal(int, int, int)
     prompt_box_drawn = Signal(object)
+    brush_stroke_started = Signal(float, float, str)
+    brush_stroke_moved = Signal(float, float, float, float, str)
+    brush_stroke_finished = Signal(object, str)
 
     _MIN_ZOOM = 0.05
     _MAX_ZOOM = 40.0
-    _VALID_INTERACTION_MODES = ("crop", "prompt_pos", "prompt_neg", "prompt_box")
+    _VALID_INTERACTION_MODES = (
+        "crop",
+        "prompt_pos",
+        "prompt_neg",
+        "prompt_box",
+        "brush_restore",
+        "brush_erase",
+    )
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -244,6 +254,12 @@ class ImageCanvas(QWidget):
         self._prompt_box: CropRect | None = None
         self._highlight_instances: tuple[ObjectInstance, ...] = ()
         self._active_instance_id: str | None = None
+
+        self._brush_preview_radius: float = 24.0
+        self._hover_widget_pos: QPointF | None = None
+        self._is_brushing: bool = False
+        self._brush_points: list[tuple[float, float]] = []
+        self._brush_last_img_pos: tuple[float, float] | None = None
 
         self._space_pressed = False
         self._is_panning = False
@@ -280,6 +296,10 @@ class ImageCanvas(QWidget):
         self._active_instance_id = None
         self._is_dragging_crop = False
         self._is_dragging_prompt_box = False
+        self._is_brushing = False
+        self._brush_points.clear()
+        self._brush_last_img_pos = None
+        self._hover_widget_pos = None
         self._is_panning = False
 
         if document is None:
@@ -417,12 +437,24 @@ class ImageCanvas(QWidget):
         self._interaction_mode = mode
         self._is_dragging_crop = False
         self._is_dragging_prompt_box = False
+        self._is_brushing = False
+        self._brush_points.clear()
+        self._brush_last_img_pos = None
         self._update_cursor()
         self.update()
 
     def interaction_mode(self) -> str:
         """Return the active left-mouse interaction mode."""
         return self._interaction_mode
+
+    def set_brush_preview_radius(self, radius_px: float) -> None:
+        """Set brush cursor preview radius in source image pixels (>= 0.5)."""
+        self._brush_preview_radius = max(0.5, float(radius_px))
+        self.update()
+
+    def brush_preview_radius(self) -> float:
+        """Return brush cursor preview radius in source image pixels."""
+        return self._brush_preview_radius
 
     def set_prompt_markers(
         self,
@@ -546,6 +578,17 @@ class ImageCanvas(QWidget):
                 event.accept()
                 return
 
+            if self._interaction_mode in ("brush_restore", "brush_erase"):
+                ix, iy = self._mapper.widget_to_image_float(pos.x(), pos.y())
+                self._is_brushing = True
+                self._brush_points = [(ix, iy)]
+                self._brush_last_img_pos = (ix, iy)
+                self._hover_widget_pos = pos
+                self.brush_stroke_started.emit(ix, iy, self._interaction_mode)
+                self.update()
+                event.accept()
+                return
+
             self._is_dragging_crop = True
             self._drag_start_pos = pos
             self._drag_current_pos = pos
@@ -562,6 +605,7 @@ class ImageCanvas(QWidget):
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         self._sync_mapper_viewport()
         pos = event.position()
+        self._hover_widget_pos = pos
 
         if self._is_panning:
             delta = pos - self._pan_last_pos
@@ -573,7 +617,20 @@ class ImageCanvas(QWidget):
             event.accept()
             return
 
-        if self._is_dragging_prompt_box and self._document is not None:
+        if self._is_brushing and self._document is not None:
+            ix, iy = self._mapper.widget_to_image_float(pos.x(), pos.y())
+            prev_x, prev_y = (
+                self._brush_last_img_pos
+                if self._brush_last_img_pos is not None
+                else (ix, iy)
+            )
+            self._brush_points.append((ix, iy))
+            self._brush_last_img_pos = (ix, iy)
+            self.brush_stroke_moved.emit(
+                prev_x, prev_y, ix, iy, self._interaction_mode
+            )
+            self.update()
+        elif self._is_dragging_prompt_box and self._document is not None:
             self._drag_current_pos = pos
             self.update()
         elif self._is_dragging_crop and self._document is not None:
@@ -587,6 +644,11 @@ class ImageCanvas(QWidget):
             if rect is not None:
                 self._crop_rect = rect
                 self.crop_rect_changed.emit(rect)
+            self.update()
+        elif (
+            self._interaction_mode in ("brush_restore", "brush_erase")
+            and self._document is not None
+        ):
             self.update()
 
         self._emit_hover_pixel(pos)
@@ -602,6 +664,27 @@ class ImageCanvas(QWidget):
         ):
             self._is_panning = False
             self._update_cursor()
+            event.accept()
+            return
+
+        if self._is_brushing and event.button() == Qt.MouseButton.LeftButton:
+            ix, iy = self._mapper.widget_to_image_float(pos.x(), pos.y())
+            prev_x, prev_y = (
+                self._brush_last_img_pos
+                if self._brush_last_img_pos is not None
+                else (ix, iy)
+            )
+            if (ix, iy) != (prev_x, prev_y):
+                self._brush_points.append((ix, iy))
+                self.brush_stroke_moved.emit(
+                    prev_x, prev_y, ix, iy, self._interaction_mode
+                )
+            points_tuple = tuple(self._brush_points)
+            self._is_brushing = False
+            self._brush_points.clear()
+            self._brush_last_img_pos = None
+            self.brush_stroke_finished.emit(points_tuple, self._interaction_mode)
+            self.update()
             event.accept()
             return
 
@@ -637,6 +720,9 @@ class ImageCanvas(QWidget):
         super().mouseReleaseEvent(event)
 
     def leaveEvent(self, event) -> None:  # type: ignore[override]
+        self._hover_widget_pos = None
+        if self._interaction_mode in ("brush_restore", "brush_erase"):
+            self.update()
         self.hover_left.emit()
         super().leaveEvent(event)
 
@@ -681,6 +767,12 @@ class ImageCanvas(QWidget):
 
         if self._prompt_points or self._prompt_box is not None or self._is_dragging_prompt_box:
             self._paint_prompt_markers(painter)
+
+        if (
+            self._interaction_mode in ("brush_restore", "brush_erase")
+            and self._hover_widget_pos is not None
+        ):
+            self._paint_brush_cursor(painter, self._hover_widget_pos)
 
         painter.end()
 
@@ -856,4 +948,19 @@ class ImageCanvas(QWidget):
             if label == 1:
                 painter.drawLine(QPointF(wx, wy - 3.0), QPointF(wx, wy + 3.0))
 
+        painter.restore()
+
+    def _paint_brush_cursor(self, painter: QPainter, pos: QPointF) -> None:
+        painter.save()
+        r = max(1.0, self._brush_preview_radius * self._mapper.effective_scale())
+        inner_color = (
+            QColor(0, 220, 90)
+            if self._interaction_mode == "brush_restore"
+            else QColor(255, 65, 65)
+        )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(255, 255, 255, 220), 2.5))
+        painter.drawEllipse(pos, r, r)
+        painter.setPen(QPen(inner_color, 1.5))
+        painter.drawEllipse(pos, r, r)
         painter.restore()
