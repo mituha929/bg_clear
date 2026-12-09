@@ -1,5 +1,7 @@
 # bgtool — Windows 智慧去背與像素精準裁切桌面工具
 
+**目前版本：`v1.0.0`**（版本異動請見 [CHANGELOG.md](CHANGELOG.md)）
+
 `bgtool` 是一款專為 Windows 10/11 (64-bit) 打造的本地優先（local-first）智慧去背、像素級整數裁切與多物件編修桌面工具（PySide6 + Python 3.11），支援傳統色彩空間演算法與離線 AI 模型混合路由，並嚴格保護原始檔案與未去背 RGB 像素。
 
 ---
@@ -103,6 +105,8 @@ $env:QT_QPA_PLATFORM = "offscreen"
 
 ## 相關文件
 
+- [版本異動紀錄（CHANGELOG）](CHANGELOG.md)
+- [去白邊加強與圖片繪畫功能規劃書（待確認）](docs/FEATURE_PLAN_HALO_AND_DRAWING_ZH.md)
 - [安裝與模型配置指南](docs/INSTALL_AND_MODELS_ZH.md)
 - [使用者操作手冊](docs/USER_GUIDE_ZH.md)
 - [第三方套件與預訓練模型授權清單](docs/THIRD_PARTY_LICENSES.md)

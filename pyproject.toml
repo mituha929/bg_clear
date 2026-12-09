@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bgtool"
-version = "0.1.0"
+version = "1.0.0"
 description = "Smart Background Removal & Pixel-Exact Cropping Tool for Windows"
 requires-python = ">=3.11,<3.12"
 dependencies = [
