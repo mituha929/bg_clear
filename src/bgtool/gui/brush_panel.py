@@ -86,11 +86,13 @@ class BrushPanel(QWidget):
         self.crop_mode_btn = QPushButton("一般 / 裁切", tool_group)
         self.restore_btn = QPushButton("恢復筆刷", tool_group)
         self.erase_btn = QPushButton("擦除筆刷", tool_group)
+        self.magic_erase_btn = QPushButton("魔術橡皮擦", tool_group)
 
         for btn, mode_key in (
             (self.crop_mode_btn, "crop"),
             (self.restore_btn, "brush_restore"),
             (self.erase_btn, "brush_erase"),
+            (self.magic_erase_btn, "magic_erase"),
         ):
             btn.setCheckable(True)
             btn.setProperty("brush_mode", mode_key)
@@ -140,6 +142,12 @@ class BrushPanel(QWidget):
         strength_row.addWidget(self.strength_slider, 1)
         strength_row.addWidget(self.strength_spin)
         param_form.addRow("筆刷強度：", strength_row)
+
+        self.magic_tolerance_spin = QSpinBox(tool_group)
+        self.magic_tolerance_spin.setRange(2, 40)
+        self.magic_tolerance_spin.setValue(12)
+        self.magic_tolerance_spin.setSuffix(" ΔE")
+        param_form.addRow("魔術容許度：", self.magic_tolerance_spin)
 
         tool_layout.addLayout(param_form)
         root.addWidget(tool_group)
@@ -194,7 +202,7 @@ class BrushPanel(QWidget):
 
     def set_brush_mode(self, mode: str, emit: bool = False) -> None:
         """Set active brush mode button programmatically."""
-        if mode not in ("crop", "brush_restore", "brush_erase"):
+        if mode not in ("crop", "brush_restore", "brush_erase", "magic_erase"):
             raise ValueError(f"Unsupported brush mode: {mode!r}")
         self._brush_mode = mode
         for btn in self.tool_btn_group.buttons():
@@ -215,6 +223,10 @@ class BrushPanel(QWidget):
     def brush_strength(self) -> float:
         """Return brush strength in [0.1, 1.0]."""
         return float(self.strength_spin.value()) / 100.0
+
+    def magic_tolerance(self) -> float:
+        """Return magic eraser CIE ΔE76 tolerance."""
+        return float(self.magic_tolerance_spin.value())
 
     def selected_target_id(self) -> str:
         """Return selected edit target ID (COMPOSITE_TARGET_ID or instance_id)."""

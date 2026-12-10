@@ -6,11 +6,13 @@ from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -31,6 +33,7 @@ class SegmentationPanel(QWidget):
     run_requested = Signal()
     cancel_requested = Signal()
     view_mode_changed = Signal(str)
+    edge_refinement_changed = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -89,6 +92,29 @@ class SegmentationPanel(QWidget):
         self.decontaminate_checkbox.setChecked(False)
         controls_layout.addWidget(self.decontaminate_checkbox)
 
+        edge_form = QFormLayout()
+        self.edge_choke_spin = QDoubleSpinBox(controls_group)
+        self.edge_choke_spin.setRange(0.0, 3.0)
+        self.edge_choke_spin.setDecimals(1)
+        self.edge_choke_spin.setSingleStep(0.2)
+        self.edge_choke_spin.setValue(0.0)
+        self.edge_choke_spin.setSuffix(" px")
+        edge_form.addRow("去白邊內縮：", self.edge_choke_spin)
+
+        self.alpha_cutoff_spin = QSpinBox(controls_group)
+        self.alpha_cutoff_spin.setRange(0, 40)
+        self.alpha_cutoff_spin.setSingleStep(2)
+        self.alpha_cutoff_spin.setValue(0)
+        edge_form.addRow("雜邊截斷門檻：", self.alpha_cutoff_spin)
+
+        self.defringe_strength_spin = QSpinBox(controls_group)
+        self.defringe_strength_spin.setRange(0, 100)
+        self.defringe_strength_spin.setSingleStep(10)
+        self.defringe_strength_spin.setValue(100)
+        self.defringe_strength_spin.setSuffix(" %")
+        edge_form.addRow("去色溢強度：", self.defringe_strength_spin)
+        controls_layout.addLayout(edge_form)
+
         btn_row = QHBoxLayout()
         self.run_btn = QPushButton("執行去背", controls_group)
         self.cancel_btn = QPushButton("取消", controls_group)
@@ -129,6 +155,18 @@ class SegmentationPanel(QWidget):
         self.view_mode_combo.currentIndexChanged.connect(
             lambda _idx: self.view_mode_changed.emit(self.view_mode())
         )
+        self.decontaminate_checkbox.toggled.connect(
+            lambda _checked: self.edge_refinement_changed.emit()
+        )
+        self.edge_choke_spin.valueChanged.connect(
+            lambda _val: self.edge_refinement_changed.emit()
+        )
+        self.alpha_cutoff_spin.valueChanged.connect(
+            lambda _val: self.edge_refinement_changed.emit()
+        )
+        self.defringe_strength_spin.valueChanged.connect(
+            lambda _val: self.edge_refinement_changed.emit()
+        )
 
     # ------------------------------------------------------------------
     # Public API
@@ -162,6 +200,18 @@ class SegmentationPanel(QWidget):
         if self.decontaminate_checkbox.isChecked():
             return EdgeDecontaminationMode.SEMI_TRANSPARENT_ONLY
         return EdgeDecontaminationMode.OFF
+
+    def edge_choke_px(self) -> float:
+        """Return inward edge choke radius in pixels (0.0 disables)."""
+        return float(self.edge_choke_spin.value())
+
+    def alpha_cutoff(self) -> int:
+        """Return low-alpha cutoff threshold in [0..40]."""
+        return int(self.alpha_cutoff_spin.value())
+
+    def defringe_strength(self) -> float:
+        """Return edge decontamination blend strength in [0.0..1.0]."""
+        return float(self.defringe_strength_spin.value()) / 100.0
 
     def view_mode(self) -> str:
         """Return the active preview view mode identifier."""

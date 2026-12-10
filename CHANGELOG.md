@@ -4,6 +4,22 @@
 
 ---
 
+## v1.1.0（2026-12-10）— 可調式去白邊、魔術橡皮擦、非破壞式圖片繪畫與 `Ctrl+Z` 快捷鍵
+
+### 本版新增與修改項目
+- **版本定位**：將 `pyproject.toml` 與 `bgtool.__version__` 更新為 `1.1.0`。
+- **可調式去白邊（Edge Defringe / Choke）與即時預覽**：
+  - 於 `OutputConfig` 與 `SegmentationPanel` 新增「去白邊內縮（`0.0–3.0 px`，預設 `0.0`）」、「雜邊截斷門檻（`0–40`，預設 `0`）」與「去色溢強度（`0–100%`，預設 `100%`）」，並延伸去溢色至 `alpha <= 254`。
+  - 右側與左側 `ImageCanvas` 即時預覽去白邊效果，且與 `PngExporter` 匯出完全一致；預設全 `0 / OFF` 時維持 100% 原圖逐像素不變。
+- **魔術橡皮擦（Magic Eraser）**：
+  - 於 `src/bgtool/core/brush.py`（`apply_magic_erase`）與 `BrushPanel` 新增「魔術橡皮擦」與 `ΔE` 容許度（`2–40`，預設 `12`），點擊封閉空白空洞可清除單一連通透明區域，不跨界誤刪白衣或眼白，並納入 `EditHistoryService` Undo/Redo。
+- **非破壞式圖片繪畫系統（`DrawingLayerService` / `DrawingPanel`）**：
+  - 新增獨立 RGBA 繪畫圖層（[drawing.py](src/bgtool/core/drawing.py)、[drawing_layer.py](src/bgtool/services/drawing_layer.py)、[drawing_panel.py](src/bgtool/gui/drawing_panel.py)），支援在整張畫布（含透明區）自由繪畫且不污染原圖與去背遮罩。
+  - 支援工具：**自由畫筆**（半徑 `0.5–200.0 px`、步進 `0.5`、預設 `2.0`、子像素抗鋸齒）、**繪畫橡皮擦**、**顏料桶（連通填色）**、**直線／矩形／圓形（空心／實心）** 與 **文字輸入工具**。
+  - 支援圖層顯示切換、清空圖層、使用者自選「匯出 PNG 時合併繪畫圖層」，以及全域 **`Ctrl+Z` 還原／`Ctrl+Y` 重做**快捷鍵。
+
+---
+
 ## v1.0.0（2026-12-10）— 初始正式基準版（M0–M9 完整交付）
 
 本版為專案首個正式基準版本（`1.0.0`），整合 M0 至 M9 全部核心、AI 混合路由、多物件編修、手動筆刷、批次處理與 Windows 封裝驗證功能：

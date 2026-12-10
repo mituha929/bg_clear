@@ -351,6 +351,10 @@ class OutputConfig:
     crop_padding: int = 0
     preserve_original_bg_on_remove: bool = False
     edge_decontamination: EdgeDecontaminationMode = EdgeDecontaminationMode.OFF
+    edge_choke_px: float = 0.0
+    alpha_cutoff: int = 0
+    defringe_strength: float = 1.0
+    include_drawing_layer: bool = True
     write_manifest: bool = True
 
 

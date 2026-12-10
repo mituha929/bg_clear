@@ -7,8 +7,10 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Iterable
 
+import cv2
 import numpy as np
 
+from bgtool.core.analysis import compute_delta_e76, rgb_to_cie_lab
 from bgtool.core.contracts import CropRect
 
 
@@ -235,3 +237,76 @@ def apply_brush_dab(
         strength=strength,
     )
     return apply_brush_stroke(alpha, original_alpha, stroke)
+
+
+def apply_magic_erase(
+    rgba: np.ndarray,
+    alpha: np.ndarray,
+    seed_x: int,
+    seed_y: int,
+    *,
+    tolerance_de: float = 12.0,
+    feather_px: float = 1.0,
+) -> tuple[np.ndarray, CropRect | None]:
+    """Erase a single 4-connected, color-similar opaque region starting at `(seed_x, seed_y)`.
+
+    Uses CIE L*a*b* ΔE76 distance from the seed pixel and restricts expansion strictly to
+    currently visible (`alpha > 0`) pixels so enclosed holes (e.g. between hair and shoulders)
+    are removed without affecting white clothing or eye whites across dark/colored boundaries.
+    """
+    if rgba.ndim != 3 or rgba.shape[2] != 4 or rgba.dtype != np.uint8:
+        raise ValueError(f"Expected uint8 (H, W, 4) rgba, got {rgba.shape} {rgba.dtype}.")
+    if alpha.shape != rgba.shape[:2] or alpha.dtype != np.uint8:
+        raise ValueError(
+            f"Expected uint8 {rgba.shape[:2]} alpha, got {alpha.shape} {alpha.dtype}."
+        )
+
+    h, w = alpha.shape
+    sx = int(seed_x)
+    sy = int(seed_y)
+    if sx < 0 or sx >= w or sy < 0 or sy >= h:
+        raise ValueError(f"Seed ({sx}, {sy}) is outside image bounds ({w}x{h}).")
+
+    if alpha[sy, sx] == 0:
+        return alpha.copy(), None
+
+    tol = float(max(0.5, _to_finite_float(tolerance_de, "tolerance_de")))
+    lab = rgb_to_cie_lab(rgba[:, :, :3])
+    seed_lab = lab[sy, sx].astype(np.float32)
+    delta_e = compute_delta_e76(lab, seed_lab)
+
+    candidate = (alpha > 0) & (delta_e <= tol)
+    if not candidate[sy, sx]:
+        candidate[sy, sx] = True
+
+    _, labels = cv2.connectedComponents(candidate.astype(np.uint8), connectivity=4)
+    seed_label = int(labels[sy, sx])
+    if seed_label <= 0:
+        return alpha.copy(), None
+
+    region = labels == seed_label
+    out = alpha.copy()
+    out[region] = 0
+
+    if feather_px > 0.0:
+        # Soften immediate 1-px outer neighbors that are still close in color to avoid harsh stair-stepping.
+        kernel = np.ones((3, 3), dtype=np.uint8)
+        dilated = cv2.dilate(region.astype(np.uint8), kernel, iterations=1) > 0
+        rim = dilated & (~region) & (out > 0) & (delta_e <= tol + 4.0)
+        if np.any(rim):
+            ramp = np.clip((delta_e[rim] - tol) / 4.0, 0.0, 1.0)
+            out[rim] = np.clip(
+                np.rint(out[rim].astype(np.float32) * ramp), 0.0, 255.0
+            ).astype(np.uint8)
+
+    diff_y, diff_x = np.where(out != alpha)
+    if diff_y.size == 0:
+        return alpha.copy(), None
+
+    dirty_rect = CropRect(
+        x=int(diff_x.min()),
+        y=int(diff_y.min()),
+        width=int(diff_x.max() - diff_x.min() + 1),
+        height=int(diff_y.max() - diff_y.min() + 1),
+    )
+    return out, dirty_rect

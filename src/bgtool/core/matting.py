@@ -8,6 +8,7 @@ import numpy as np
 from bgtool.core.contracts import (
     CancellationToken,
     DevicePreference,
+    EdgeDecontaminationMode,
     ImageDocument,
     Mask,
 )
@@ -77,10 +78,12 @@ def decontaminate_semi_transparent_edges(
     rgba: np.ndarray,
     alpha: np.ndarray,
     radius: int = 15,
+    upper_alpha: int = 245,
+    strength: float = 1.0,
 ) -> np.ndarray:
-    """Estimate clean foreground RGB exclusively at semi-transparent edge pixels (`5 <= alpha <= 245` on edge band).
+    """Estimate clean foreground RGB exclusively at semi-transparent edge pixels (`5 <= alpha <= upper_alpha` on edge band).
 
-    Strictly preserves bit-identical RGB at `alpha > 245` (including 254..255) and `alpha < 5` (including 0..4) pixels.
+    Strictly preserves bit-identical RGB at `alpha > upper_alpha` and `alpha < 5` pixels.
     """
     if rgba.ndim != 3 or rgba.shape[2] != 4 or rgba.dtype != np.uint8:
         raise ValueError(f"Expected uint8 (H, W, 4) rgba, got {rgba.shape} {rgba.dtype}.")
@@ -89,13 +92,18 @@ def decontaminate_semi_transparent_edges(
             f"Expected uint8 {rgba.shape[:2]} alpha, got {alpha.shape} {alpha.dtype}."
         )
 
+    strength_clamped = float(np.clip(strength, 0.0, 1.0))
     out = rgba.copy()
+    if strength_clamped <= 0.0:
+        return out
+
+    upper = int(np.clip(upper_alpha, 5, 254))
     edge_band = compute_local_edge_band(alpha, radius_px=max(4, int(radius)))
-    semi = (alpha >= 5) & (alpha <= 245) & edge_band
+    semi = (alpha >= 5) & (alpha <= upper) & edge_band
     if not np.any(semi):
         return out
 
-    fg_solid = alpha > 245
+    fg_solid = alpha > upper
     if not np.any(fg_solid):
         return out
 
@@ -110,9 +118,12 @@ def decontaminate_semi_transparent_edges(
     valid_w = blur_w > 1e-4
     target = semi & valid_w
     if np.any(target):
-        est_rgb = np.clip(
-            np.rint(blur_rgb / (blur_w[..., None] + 1e-5)), 0.0, 255.0
-        ).astype(np.uint8)
+        est_rgb_f = np.clip(blur_rgb / (blur_w[..., None] + 1e-5), 0.0, 255.0)
+        if strength_clamped < 1.0:
+            blended = rgb_f * (1.0 - strength_clamped) + est_rgb_f * strength_clamped
+            est_rgb = np.clip(np.rint(blended), 0.0, 255.0).astype(np.uint8)
+        else:
+            est_rgb = np.rint(est_rgb_f).astype(np.uint8)
         out[target, :3] = est_rgb[target]
 
     # Nearest solid foreground fallback if a semi-transparent pixel is farther than `radius`.
@@ -131,6 +142,67 @@ def decontaminate_semi_transparent_edges(
             sel_y = fb_ys[valid_lbl]
             sel_x = fb_xs[valid_lbl]
             src_idx = lbls[valid_lbl]
-            out[sel_y, sel_x, :3] = rgba[fg_ys[src_idx], fg_xs[src_idx], :3]
+            src_rgb = rgba[fg_ys[src_idx], fg_xs[src_idx], :3]
+            if strength_clamped < 1.0:
+                orig_rgb = rgba[sel_y, sel_x, :3].astype(np.float32)
+                blended_fb = orig_rgb * (1.0 - strength_clamped) + src_rgb.astype(np.float32) * strength_clamped
+                out[sel_y, sel_x, :3] = np.clip(np.rint(blended_fb), 0.0, 255.0).astype(np.uint8)
+            else:
+                out[sel_y, sel_x, :3] = src_rgb
 
     return out
+
+
+def apply_edge_refinement(
+    rgba: np.ndarray,
+    alpha: np.ndarray,
+    *,
+    edge_decontamination: EdgeDecontaminationMode = EdgeDecontaminationMode.OFF,
+    edge_choke_px: float = 0.0,
+    alpha_cutoff: int = 0,
+    defringe_strength: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply non-destructive edge halo refinement (cutoff, subpixel inward choke, and defringe).
+
+    When all parameters are at defaults (`OFF`, `edge_choke_px=0.0`, `alpha_cutoff=0`),
+    returns bit-identical RGB and alpha without modification.
+    """
+    if rgba.ndim != 3 or rgba.shape[2] != 4 or rgba.dtype != np.uint8:
+        raise ValueError(f"Expected uint8 (H, W, 4) rgba, got {rgba.shape} {rgba.dtype}.")
+    if alpha.shape != rgba.shape[:2] or alpha.dtype != np.uint8:
+        raise ValueError(
+            f"Expected uint8 {rgba.shape[:2]} alpha, got {alpha.shape} {alpha.dtype}."
+        )
+
+    refined_alpha = alpha.copy()
+
+    cutoff = int(np.clip(alpha_cutoff, 0, 254))
+    if cutoff > 0:
+        refined_alpha[refined_alpha < cutoff] = 0
+
+    choke = float(max(0.0, edge_choke_px))
+    if choke > 0.0 and np.any(refined_alpha > 0):
+        fg_binary = (refined_alpha > 0).astype(np.uint8)
+        dist = cv2.distanceTransform(fg_binary, cv2.DIST_L2, 5)
+        band = (refined_alpha > 0) & (dist < choke + 1.0)
+        if np.any(band):
+            scale = np.clip(dist[band] - choke, 0.0, 1.0)
+            refined_alpha[band] = np.clip(
+                np.rint(refined_alpha[band].astype(np.float32) * scale),
+                0.0,
+                255.0,
+            ).astype(np.uint8)
+
+    if edge_decontamination == EdgeDecontaminationMode.SEMI_TRANSPARENT_ONLY:
+        out_rgba = decontaminate_semi_transparent_edges(
+            rgba,
+            refined_alpha,
+            radius=15,
+            upper_alpha=254,
+            strength=defringe_strength,
+        )
+    else:
+        out_rgba = rgba.copy()
+
+    out_rgba[:, :, 3] = refined_alpha
+    return out_rgba, refined_alpha

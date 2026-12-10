@@ -11,7 +11,7 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
-from PySide6.QtGui import QAction, QCloseEvent, QColor, QKeySequence
+from PySide6.QtGui import QAction, QCloseEvent, QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QColorDialog,
     QComboBox,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QGroupBox,
+    QInputDialog,
     QLabel,
     QMainWindow,
     QMessageBox,
@@ -34,7 +35,14 @@ from bgtool.core.brush import (
     BrushStroke,
     apply_brush_dab,
     apply_brush_stroke,
+    apply_magic_erase,
 )
+from bgtool.core.drawing import (
+    DrawingTool,
+    apply_draw_stroke,
+    composite_rgba_over,
+)
+from bgtool.core.matting import apply_edge_refinement
 from bgtool.core.contracts import (
     BackgroundAnalyzer,
     BgToolError,
@@ -65,9 +73,11 @@ from bgtool.core.instances import (
 from bgtool.gui.batch_panel import BatchPanel
 from bgtool.gui.brush_panel import BrushPanel
 from bgtool.gui.crop_panel import CropPanel
+from bgtool.gui.drawing_panel import DrawingPanel
 from bgtool.gui.image_canvas import ImageCanvas, PreviewBackground
 from bgtool.gui.object_list_panel import ObjectListPanel
 from bgtool.gui.segmentation_panel import SegmentationPanel
+from bgtool.services.drawing_layer import DrawingLayerService
 from bgtool.services.batch_service import (
     BatchCancellationToken,
     BatchConfig,
@@ -537,10 +547,14 @@ class MainWindow(QMainWindow):
 
         # M6 Manual brush & edit history state
         self._edit_history = EditHistoryService()
+        self._drawing_layer = DrawingLayerService()
         self._brush_target_id: str = COMPOSITE_TARGET_ID
         self._live_stroke_mask: np.ndarray | None = None
         self._live_stroke_before: np.ndarray | None = None
         self._live_stroke_mode: BrushMode | None = None
+        self._live_draw_layer: np.ndarray | None = None
+        self._live_draw_points: list[tuple[float, float]] = []
+        self._last_edit_domain: str = "mask"
         self._pending_preserve_manual_edits: bool = False
         self._syncing_interaction_mode: bool = False
 
@@ -651,11 +665,13 @@ class MainWindow(QMainWindow):
         self.segmentation_panel = SegmentationPanel(self.side_tabs)
         self.object_list_panel = ObjectListPanel(self.side_tabs)
         self.brush_panel = BrushPanel(self.side_tabs)
+        self.drawing_panel = DrawingPanel(self.side_tabs)
         self.crop_panel = CropPanel(self.side_tabs)
         self.batch_panel = BatchPanel(self.side_tabs)
         self.side_tabs.addTab(self.segmentation_panel, "智慧去背")
         self.side_tabs.addTab(self.object_list_panel, "多物件管理")
         self.side_tabs.addTab(self.brush_panel, "手動修正")
+        self.side_tabs.addTab(self.drawing_panel, "圖片繪畫")
         self.side_tabs.addTab(self.crop_panel, "精確裁切")
         self.side_tabs.addTab(self.batch_panel, "批次處理")
         layout.addWidget(self.side_tabs)
@@ -719,6 +735,10 @@ class MainWindow(QMainWindow):
             canvas.brush_stroke_started.connect(self._on_brush_stroke_started)
             canvas.brush_stroke_moved.connect(self._on_brush_stroke_moved)
             canvas.brush_stroke_finished.connect(self._on_brush_stroke_finished)
+            canvas.magic_erase_clicked.connect(self._on_magic_erase_clicked)
+            canvas.draw_bucket_clicked.connect(self._on_draw_bucket_clicked)
+            canvas.draw_text_clicked.connect(self._on_draw_text_clicked)
+            canvas.draw_shape_finished.connect(self._on_draw_shape_finished)
 
         self.canvas.crop_rect_changed.connect(self._on_left_canvas_crop_changed)
         self.result_canvas.crop_rect_changed.connect(self._on_right_canvas_crop_changed)
@@ -736,6 +756,9 @@ class MainWindow(QMainWindow):
         self.segmentation_panel.run_requested.connect(self.run_segmentation)
         self.segmentation_panel.cancel_requested.connect(self.cancel_segmentation)
         self.segmentation_panel.view_mode_changed.connect(self._apply_view_mode)
+        self.segmentation_panel.edge_refinement_changed.connect(
+            self._refresh_edge_refinement_preview
+        )
 
         # Multi-object & prompt panel wiring
         self.object_list_panel.active_instance_changed.connect(
@@ -764,6 +787,18 @@ class MainWindow(QMainWindow):
         self.brush_panel.undo_requested.connect(self.undo)
         self.brush_panel.redo_requested.connect(self.redo)
         self.brush_panel.reset_target_requested.connect(self.reset_current_brush_target)
+
+        # Drawing panel wiring & Ctrl+Z / Ctrl+Y shortcuts
+        self.drawing_panel.tool_mode_changed.connect(self._on_drawing_mode_changed)
+        self.drawing_panel.visibility_changed.connect(self._refresh_drawing_preview)
+        self.drawing_panel.undo_requested.connect(self.undo_drawing)
+        self.drawing_panel.redo_requested.connect(self.redo_drawing)
+        self.drawing_panel.clear_requested.connect(self.clear_drawing_layer)
+
+        self._undo_shortcut = QShortcut(QKeySequence.StandardKey.Undo, self)
+        self._undo_shortcut.activated.connect(self._on_shortcut_undo)
+        self._redo_shortcut = QShortcut(QKeySequence.StandardKey.Redo, self)
+        self._redo_shortcut.activated.connect(self._on_shortcut_redo)
 
         # Batch panel wiring
         self.batch_panel.add_files_requested.connect(self.open_batch_files_dialog)
@@ -1022,6 +1057,7 @@ class MainWindow(QMainWindow):
         cmd = self._edit_history.undo()
         if cmd is None:
             return None
+        self._last_edit_domain = "mask"
         self._sync_state_from_edit_history(cmd.target_id)
         self.status_msg_label.setText(f"已復原：{cmd.label}")
         return cmd
@@ -1031,9 +1067,70 @@ class MainWindow(QMainWindow):
         cmd = self._edit_history.redo()
         if cmd is None:
             return None
+        self._last_edit_domain = "mask"
         self._sync_state_from_edit_history(cmd.target_id)
         self.status_msg_label.setText(f"已重做：{cmd.label}")
         return cmd
+
+    def undo_drawing(self) -> Any:
+        """Undo the latest drawing overlay command."""
+        cmd = self._drawing_layer.undo()
+        if cmd is None:
+            return None
+        self._last_edit_domain = "drawing"
+        self._refresh_drawing_preview()
+        self.status_msg_label.setText(f"已復原繪畫：{cmd.label}")
+        return cmd
+
+    def redo_drawing(self) -> Any:
+        """Redo the most recently undone drawing overlay command."""
+        cmd = self._drawing_layer.redo()
+        if cmd is None:
+            return None
+        self._last_edit_domain = "drawing"
+        self._refresh_drawing_preview()
+        self.status_msg_label.setText(f"已重做繪畫：{cmd.label}")
+        return cmd
+
+    def clear_drawing_layer(self) -> None:
+        """Reversibly clear the drawing overlay layer."""
+        if self._document is None:
+            return
+        cmd = self._drawing_layer.clear()
+        if cmd is not None:
+            self._last_edit_domain = "drawing"
+            self._refresh_drawing_preview()
+            self.status_msg_label.setText("已清空繪畫圖層")
+
+    def _on_shortcut_undo(self) -> None:
+        """Handle Ctrl+Z according to active mode or most recent edit domain."""
+        mode = self.canvas.interaction_mode()
+        if mode.startswith("draw_") and self._drawing_layer.can_undo:
+            self.undo_drawing()
+            return
+        if self._last_edit_domain == "drawing" and self._drawing_layer.can_undo:
+            self.undo_drawing()
+            return
+        if self._edit_history.can_undo:
+            self.undo()
+            return
+        if self._drawing_layer.can_undo:
+            self.undo_drawing()
+
+    def _on_shortcut_redo(self) -> None:
+        """Handle Ctrl+Y / Ctrl+Shift+Z according to active mode or most recent edit domain."""
+        mode = self.canvas.interaction_mode()
+        if mode.startswith("draw_") and self._drawing_layer.can_redo:
+            self.redo_drawing()
+            return
+        if self._last_edit_domain == "drawing" and self._drawing_layer.can_redo:
+            self.redo_drawing()
+            return
+        if self._edit_history.can_redo:
+            self.redo()
+            return
+        if self._drawing_layer.can_redo:
+            self.redo_drawing()
 
     def reset_current_brush_target(self) -> EditCommand | None:
         """Reversibly reset the active brush target mask back to its model baseline."""
@@ -1107,6 +1204,10 @@ class MainWindow(QMainWindow):
             crop_padding=self.object_list_panel.crop_padding(),
             preserve_original_bg_on_remove=self.object_list_panel.preserve_original_bg_on_remove(),
             edge_decontamination=self.segmentation_panel.edge_decontamination(),
+            edge_choke_px=self.segmentation_panel.edge_choke_px(),
+            alpha_cutoff=self.segmentation_panel.alpha_cutoff(),
+            defringe_strength=self.segmentation_panel.defringe_strength(),
+            include_drawing_layer=self.drawing_panel.include_in_export(),
             write_manifest=self.object_list_panel.write_manifest(),
         )
 
@@ -1143,9 +1244,22 @@ class MainWindow(QMainWindow):
                 )
             instances = ()
 
+        drawing_overlay = (
+            self._drawing_layer.get_layer_rgba()
+            if config.include_drawing_layer and self._drawing_layer.has_strokes
+            else None
+        )
+
+        export_kwargs: dict[str, Any] = {"instances": instances}
+        if drawing_overlay is not None:
+            export_kwargs["drawing_overlay"] = drawing_overlay
+
         try:
             output_paths, manifest_path = self._exporter.export(
-                self._document, mask, config, instances=instances
+                self._document,
+                mask,
+                config,
+                **export_kwargs,
             )
         except BgToolError as exc:
             QMessageBox.warning(self, "匯出失敗", str(exc))
@@ -1640,6 +1754,8 @@ class MainWindow(QMainWindow):
             self._active_instance_id = added[0].instance_id
             self._refresh_instances_and_preview()
             self._refresh_brush_panel()
+        self._refresh_drawing_preview()
+        self._refresh_edge_refinement_preview()
         return tuple(added)
 
     def run_text_segmentation(
@@ -2018,6 +2134,10 @@ class MainWindow(QMainWindow):
         self._document = document
         self._document_version += 1
         self._edit_history.reset_for_document(document)
+        self._drawing_layer.reset_for_document(document)
+        self._live_draw_layer = None
+        self._live_draw_points.clear()
+        self._last_edit_domain = "mask"
 
         self.canvas.set_document(document)
         self.result_canvas.set_document(document)
@@ -2031,6 +2151,8 @@ class MainWindow(QMainWindow):
             self._optional_p2_dialog.set_document(document)
             self._optional_p2_dialog.set_running(False)
         self._refresh_brush_panel()
+        self._refresh_drawing_preview()
+        self._refresh_edge_refinement_preview()
 
         self.run_seg_action.setEnabled(True)
         self.cancel_seg_action.setEnabled(False)
@@ -2132,6 +2254,8 @@ class MainWindow(QMainWindow):
         self.segmentation_panel.set_result(result)
         self._refresh_instances_and_preview()
         self._refresh_brush_panel()
+        self._refresh_drawing_preview()
+        self._refresh_edge_refinement_preview()
 
         review_suffix = "（需人工複核）" if result.needs_review else ""
         self.status_msg_label.setText(
@@ -2234,6 +2358,8 @@ class MainWindow(QMainWindow):
         self.clear_prompts()
         self._refresh_instances_and_preview()
         self._refresh_brush_panel()
+        self._refresh_drawing_preview()
+        self._refresh_edge_refinement_preview()
 
         self.status_msg_label.setText(f"已新增提示物件：{new_inst.name}")
         self.prompt_finished.emit(new_inst)
@@ -2321,10 +2447,59 @@ class MainWindow(QMainWindow):
         try:
             self.canvas.set_interaction_mode(mode)
             self.result_canvas.set_interaction_mode(mode)
-            if mode in ("brush_restore", "brush_erase"):
+            if mode in ("brush_restore", "brush_erase", "magic_erase"):
                 self.object_list_panel.set_prompt_mode("crop")
+                self.drawing_panel.set_tool_mode("crop")
+                radius = self.brush_panel.brush_radius()
+                self.canvas.set_brush_preview_radius(radius)
+                self.result_canvas.set_brush_preview_radius(radius)
         finally:
             self._syncing_interaction_mode = False
+
+    @Slot(str)
+    def _on_drawing_mode_changed(self, mode: str) -> None:
+        if self._syncing_interaction_mode:
+            return
+        self._syncing_interaction_mode = True
+        try:
+            self.canvas.set_interaction_mode(mode)
+            self.result_canvas.set_interaction_mode(mode)
+            if mode.startswith("draw_"):
+                self.object_list_panel.set_prompt_mode("crop")
+                self.brush_panel.set_brush_mode("crop")
+                radius = self.drawing_panel.current_style().radius
+                self.canvas.set_brush_preview_radius(radius)
+                self.result_canvas.set_brush_preview_radius(radius)
+        finally:
+            self._syncing_interaction_mode = False
+
+    def _refresh_edge_refinement_preview(self) -> None:
+        decontam = self.segmentation_panel.edge_decontamination()
+        choke = self.segmentation_panel.edge_choke_px()
+        cutoff = self.segmentation_panel.alpha_cutoff()
+        strength = self.segmentation_panel.defringe_strength()
+        self.canvas.set_edge_refinement_preview(decontam, choke, cutoff, strength)
+        self.result_canvas.set_edge_refinement_preview(decontam, choke, cutoff, strength)
+
+    def _refresh_drawing_preview(self) -> None:
+        if self._document is None:
+            self.canvas.set_drawing_overlay(None, True)
+            self.result_canvas.set_drawing_overlay(None, True)
+            self.drawing_panel.set_history_state(False, False, False)
+            return
+        overlay = (
+            self._live_draw_layer
+            if self._live_draw_layer is not None
+            else self._drawing_layer.get_layer_rgba()
+        )
+        visible = self.drawing_panel.is_layer_visible()
+        self.canvas.set_drawing_overlay(overlay, visible)
+        self.result_canvas.set_drawing_overlay(overlay, visible)
+        self.drawing_panel.set_history_state(
+            self._drawing_layer.can_undo,
+            self._drawing_layer.can_redo,
+            self._drawing_layer.has_strokes,
+        )
 
     @Slot(float)
     def _on_brush_radius_changed(self, radius_px: float) -> None:
@@ -2335,6 +2510,8 @@ class MainWindow(QMainWindow):
     def _on_brush_target_changed(self, target_id: str) -> None:
         self._brush_target_id = target_id or COMPOSITE_TARGET_ID
         self._refresh_brush_panel()
+        self._refresh_drawing_preview()
+        self._refresh_edge_refinement_preview()
 
     def _ensure_brush_target_in_history(self, target_id: str) -> str:
         if self._document is None:
@@ -2367,6 +2544,22 @@ class MainWindow(QMainWindow):
     def _on_brush_stroke_started(self, ix: float, iy: float, mode_str: str) -> None:
         if self._document is None:
             return
+        if mode_str in ("draw_pen", "draw_eraser"):
+            style = self.drawing_panel.current_style()
+            self.canvas.set_brush_preview_radius(style.radius)
+            self.result_canvas.set_brush_preview_radius(style.radius)
+            self._live_draw_points = [(ix, iy)]
+            base_layer = self._drawing_layer.get_layer_rgba()
+            updated, _ = apply_draw_stroke(
+                base_layer,
+                [(ix, iy)],
+                style,
+                eraser=(mode_str == "draw_eraser"),
+            )
+            self._live_draw_layer = updated
+            self._refresh_drawing_preview()
+            return
+
         target_id = self._ensure_brush_target_in_history(self._brush_target_id)
         self._brush_target_id = target_id
         base_alpha = self._edit_history.get_mask(target_id)
@@ -2393,7 +2586,23 @@ class MainWindow(QMainWindow):
     def _on_brush_stroke_moved(
         self, prev_ix: float, prev_iy: float, ix: float, iy: float, mode_str: str
     ) -> None:
-        if self._document is None or self._live_stroke_mask is None:
+        if self._document is None:
+            return
+        if mode_str in ("draw_pen", "draw_eraser"):
+            if self._live_draw_layer is None:
+                return
+            style = self.drawing_panel.current_style()
+            self._live_draw_points.append((ix, iy))
+            updated, _ = apply_draw_stroke(
+                self._live_draw_layer,
+                [(prev_ix, prev_iy), (ix, iy)],
+                style,
+                eraser=(mode_str == "draw_eraser"),
+            )
+            self._live_draw_layer = updated
+            self._refresh_drawing_preview()
+            return
+        if self._live_stroke_mask is None:
             return
         brush_mode = self._live_stroke_mode or (
             BrushMode.RESTORE if mode_str == "brush_restore" else BrushMode.ERASE
@@ -2415,8 +2624,24 @@ class MainWindow(QMainWindow):
 
     @Slot(object, str)
     def _on_brush_stroke_finished(self, points: object, mode_str: str) -> None:
+        if self._document is None:
+            return
+        if mode_str in ("draw_pen", "draw_eraser"):
+            pts = tuple(points) if isinstance(points, (list, tuple)) else tuple(self._live_draw_points)
+            self._live_draw_layer = None
+            self._live_draw_points.clear()
+            if pts:
+                style = self.drawing_panel.current_style()
+                cmd = self._drawing_layer.apply_stroke(
+                    pts, style, eraser=(mode_str == "draw_eraser")
+                )
+                if cmd is not None:
+                    self._last_edit_domain = "drawing"
+            self._refresh_drawing_preview()
+            return
+
         del points
-        if self._document is None or self._live_stroke_mask is None:
+        if self._live_stroke_mask is None:
             return
         target_id = self._brush_target_id
         final_mask = self._live_stroke_mask
@@ -2429,8 +2654,97 @@ class MainWindow(QMainWindow):
         self._live_stroke_before = None
         self._live_stroke_mode = None
 
+        self._last_edit_domain = "mask"
         self._edit_history.record_mask_change(target_id, final_mask, label=label)
         self._sync_state_from_edit_history(target_id)
+
+    @Slot(int, int)
+    def _on_magic_erase_clicked(self, px: int, py: int) -> None:
+        if self._document is None:
+            return
+        target_id = self._ensure_brush_target_in_history(self._brush_target_id)
+        self._brush_target_id = target_id
+        cur_alpha = self._edit_history.get_mask(target_id)
+        updated, dirty = apply_magic_erase(
+            self._document.rgba,
+            cur_alpha,
+            px,
+            py,
+            tolerance_de=self.brush_panel.magic_tolerance(),
+        )
+        if dirty is None:
+            self.status_msg_label.setText("魔術橡皮擦：點擊位置已透明或無可清除區域")
+            return
+        self._last_edit_domain = "mask"
+        self._edit_history.record_mask_change(target_id, updated, label="魔術橡皮擦")
+        self._sync_state_from_edit_history(target_id)
+        self.status_msg_label.setText(f"魔術橡皮擦已清除封閉區域 ({px}, {py})")
+
+    def _build_current_composite_rgba(self) -> np.ndarray:
+        assert self._document is not None
+        if self._composed_mask is not None:
+            base_alpha = self._composed_mask.data
+        elif self._segmentation_result is not None:
+            base_alpha = self._segmentation_result.composite_mask.data
+        else:
+            base_alpha = self._document.original_alpha
+        clamped = np.minimum(base_alpha, self._document.original_alpha).astype(np.uint8, copy=False)
+        refined, _ = apply_edge_refinement(
+            self._document.rgba,
+            clamped,
+            edge_decontamination=self.segmentation_panel.edge_decontamination(),
+            edge_choke_px=self.segmentation_panel.edge_choke_px(),
+            alpha_cutoff=self.segmentation_panel.alpha_cutoff(),
+            defringe_strength=self.segmentation_panel.defringe_strength(),
+        )
+        return composite_rgba_over(refined, self._drawing_layer.get_layer_rgba())
+
+    @Slot(int, int)
+    def _on_draw_bucket_clicked(self, px: int, py: int) -> None:
+        if self._document is None:
+            return
+        style = self.drawing_panel.current_style()
+        ref_rgba = self._build_current_composite_rgba()
+        cmd = self._drawing_layer.apply_bucket(px, py, style, reference_rgba=ref_rgba)
+        if cmd is not None:
+            self._last_edit_domain = "drawing"
+            self._refresh_drawing_preview()
+            self.status_msg_label.setText(f"顏料桶已填滿 ({px}, {py})")
+
+    @Slot(int, int)
+    def _on_draw_text_clicked(self, px: int, py: int) -> None:
+        if self._document is None:
+            return
+        text, ok = QInputDialog.getText(self, "文字工具", "請輸入要繪製的文字：")
+        if not ok or not text.strip():
+            return
+        style = self.drawing_panel.current_style()
+        cmd = self._drawing_layer.apply_text(px, py, text, style)
+        if cmd is not None:
+            self._last_edit_domain = "drawing"
+            self._refresh_drawing_preview()
+            self.status_msg_label.setText("已繪製文字")
+
+    @Slot(float, float, float, float, str)
+    def _on_draw_shape_finished(
+        self, sx: float, sy: float, ex: float, ey: float, mode_str: str
+    ) -> None:
+        if self._document is None:
+            return
+        tool_map = {
+            "draw_line": DrawingTool.LINE,
+            "draw_rectangle": DrawingTool.RECTANGLE,
+            "draw_ellipse": DrawingTool.ELLIPSE,
+        }
+        tool = tool_map.get(mode_str)
+        if tool is None:
+            return
+        style = self.drawing_panel.current_style()
+        cmd = self._drawing_layer.apply_shape((sx, sy), (ex, ey), tool, style)
+        if cmd is not None:
+            self._last_edit_domain = "drawing"
+            self._refresh_drawing_preview()
+            self.status_msg_label.setText(f"已繪製{tool.value}")
 
     def _apply_live_target_mask_preview(
         self, target_id: str, live_alpha: np.ndarray
@@ -2501,6 +2815,8 @@ class MainWindow(QMainWindow):
                 self._apply_view_mode(self.segmentation_panel.view_mode())
 
         self._refresh_brush_panel()
+        self._refresh_drawing_preview()
+        self._refresh_edge_refinement_preview()
 
     def _refresh_brush_panel(self) -> None:
         if (
@@ -2708,6 +3024,8 @@ class MainWindow(QMainWindow):
 
         self._apply_view_mode(self.segmentation_panel.view_mode())
         self._refresh_brush_panel()
+        self._refresh_drawing_preview()
+        self._refresh_edge_refinement_preview()
 
         if overlap_warnings:
             msgs = "; ".join(w.message for w in overlap_warnings)

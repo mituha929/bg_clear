@@ -25,8 +25,9 @@ from bgtool.core.contracts import (
     ObjectInstance,
     OutputConfig,
 )
+from bgtool.core.drawing import composite_rgba_over
 from bgtool.core.instances import DefaultInstanceService, compute_bbox_from_alpha
-from bgtool.core.matting import decontaminate_semi_transparent_edges
+from bgtool.core.matting import apply_edge_refinement
 from bgtool.io.naming import (
     _paths_match,
     _to_fs_path,
@@ -73,15 +74,18 @@ def _validate_mask_for_document(mask: Mask, document: ImageDocument) -> None:
 def _apply_mask_to_rgba(
     document: ImageDocument,
     alpha_mask: np.ndarray,
-    edge_decontamination: EdgeDecontaminationMode,
+    config: OutputConfig,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Clamp `alpha_mask` to `document.original_alpha` and apply optional edge decontamination."""
-    out_rgba = document.rgba.copy()
+    """Clamp `alpha_mask` to `document.original_alpha` and apply configurable edge refinement."""
     final_alpha = np.minimum(alpha_mask, document.original_alpha).astype(np.uint8, copy=False)
-    if edge_decontamination == EdgeDecontaminationMode.SEMI_TRANSPARENT_ONLY:
-        out_rgba = decontaminate_semi_transparent_edges(out_rgba, final_alpha)
-    out_rgba[:, :, 3] = final_alpha
-    return out_rgba, final_alpha
+    return apply_edge_refinement(
+        document.rgba,
+        final_alpha,
+        edge_decontamination=config.edge_decontamination,
+        edge_choke_px=config.edge_choke_px,
+        alpha_cutoff=config.alpha_cutoff,
+        defringe_strength=config.defringe_strength,
+    )
 
 
 def _commit_temp_file(
@@ -221,9 +225,19 @@ class PngExporter(ExportService):
         mask: Mask | None,
         config: OutputConfig,
         instances: tuple[ObjectInstance, ...] = (),
+        drawing_overlay: np.ndarray | None = None,
     ) -> tuple[tuple[Path, ...], Path | None]:
+        if drawing_overlay is not None:
+            if drawing_overlay.shape != (document.height, document.width, 4) or drawing_overlay.dtype != np.uint8:
+                raise BgToolError(
+                    f"drawing_overlay must be uint8 ({document.height}, {document.width}, 4), got {drawing_overlay.shape} {drawing_overlay.dtype}.",
+                    error_code="INVALID_DRAWING_OVERLAY",
+                )
+
         if config.multi_object_mode == MultiObjectOutputMode.EXPORT_INDIVIDUAL:
-            return self._export_individual(document, config, instances)
+            return self._export_individual(
+                document, config, instances, drawing_overlay=drawing_overlay
+            )
 
         if config.crop_rect is not None:
             config.crop_rect.validate_against(document.width, document.height)
@@ -251,10 +265,13 @@ class PngExporter(ExportService):
 
         if active_mask is not None:
             out_rgba, _ = _apply_mask_to_rgba(
-                document, active_mask.data, config.edge_decontamination
+                document, active_mask.data, config
             )
         else:
             out_rgba = document.rgba.copy()
+
+        if config.include_drawing_layer and drawing_overlay is not None:
+            out_rgba = composite_rgba_over(out_rgba, drawing_overlay)
 
         if config.crop_rect is not None:
             x, y, r, b = config.crop_rect.as_box()
@@ -287,6 +304,7 @@ class PngExporter(ExportService):
         document: ImageDocument,
         config: OutputConfig,
         instances: tuple[ObjectInstance, ...],
+        drawing_overlay: np.ndarray | None = None,
     ) -> tuple[tuple[Path, ...], Path | None]:
         selected = tuple(inst for inst in instances if inst.selected)
         if not selected:
@@ -355,8 +373,10 @@ class PngExporter(ExportService):
 
         for idx, item in enumerate(prepared, start=1):
             out_rgba, _ = _apply_mask_to_rgba(
-                document, item.final_alpha, config.edge_decontamination
+                document, item.final_alpha, config
             )
+            if config.include_drawing_layer and drawing_overlay is not None:
+                out_rgba = composite_rgba_over(out_rgba, drawing_overlay)
             sliced_rgba = np.ascontiguousarray(
                 out_rgba[item.y0 : item.y1, item.x0 : item.x1, :]
             )

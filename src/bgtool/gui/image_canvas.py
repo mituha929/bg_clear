@@ -23,7 +23,15 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
-from bgtool.core.contracts import CropRect, ImageDocument, Mask, ObjectInstance
+from bgtool.core.contracts import (
+    CropRect,
+    EdgeDecontaminationMode,
+    ImageDocument,
+    Mask,
+    ObjectInstance,
+)
+from bgtool.core.drawing import composite_rgba_over
+from bgtool.core.matting import apply_edge_refinement
 
 
 class PreviewBackground(str, Enum):
@@ -214,6 +222,10 @@ class ImageCanvas(QWidget):
     brush_stroke_started = Signal(float, float, str)
     brush_stroke_moved = Signal(float, float, float, float, str)
     brush_stroke_finished = Signal(object, str)
+    magic_erase_clicked = Signal(int, int)
+    draw_bucket_clicked = Signal(int, int)
+    draw_text_clicked = Signal(int, int)
+    draw_shape_finished = Signal(float, float, float, float, str)
 
     _MIN_ZOOM = 0.05
     _MAX_ZOOM = 40.0
@@ -224,6 +236,14 @@ class ImageCanvas(QWidget):
         "prompt_box",
         "brush_restore",
         "brush_erase",
+        "magic_erase",
+        "draw_pen",
+        "draw_eraser",
+        "draw_bucket",
+        "draw_line",
+        "draw_rectangle",
+        "draw_ellipse",
+        "draw_text",
     )
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -260,6 +280,17 @@ class ImageCanvas(QWidget):
         self._is_brushing: bool = False
         self._brush_points: list[tuple[float, float]] = []
         self._brush_last_img_pos: tuple[float, float] | None = None
+
+        self._edge_decontamination = EdgeDecontaminationMode.OFF
+        self._edge_choke_px: float = 0.0
+        self._alpha_cutoff: int = 0
+        self._defringe_strength: float = 1.0
+
+        self._drawing_overlay_rgba: np.ndarray | None = None
+        self._drawing_overlay_visible: bool = True
+        self._is_dragging_shape: bool = False
+        self._shape_start_img_pos: tuple[float, float] | None = None
+        self._shape_end_img_pos: tuple[float, float] | None = None
 
         self._space_pressed = False
         self._is_panning = False
@@ -368,8 +399,32 @@ class ImageCanvas(QWidget):
         self._mapper.pan_y = other._mapper.pan_y
         self.update()
 
+    def set_edge_refinement_preview(
+        self,
+        edge_decontamination: EdgeDecontaminationMode,
+        edge_choke_px: float,
+        alpha_cutoff: int,
+        defringe_strength: float,
+    ) -> None:
+        """Update live edge halo refinement preview parameters (non-destructive)."""
+        self._edge_decontamination = edge_decontamination
+        self._edge_choke_px = float(edge_choke_px)
+        self._alpha_cutoff = int(alpha_cutoff)
+        self._defringe_strength = float(defringe_strength)
+        self._rebuild_display_image()
+        self.update()
+
+    def set_drawing_overlay(
+        self, overlay_rgba: np.ndarray | None, visible: bool = True
+    ) -> None:
+        """Set the non-destructive drawing overlay buffer for live canvas preview."""
+        self._drawing_overlay_rgba = overlay_rgba
+        self._drawing_overlay_visible = bool(visible)
+        self._rebuild_display_image()
+        self.update()
+
     def _rebuild_display_image(self) -> None:
-        """Rebuild the display-only QImage from document.rgba and optional result mask."""
+        """Rebuild the display-only QImage from document.rgba, result mask, edge refinement, and drawing layer."""
         if self._document is None:
             self._display_image = None
             return
@@ -378,10 +433,24 @@ class ImageCanvas(QWidget):
         if self._result_mask is None:
             rgba = np.ascontiguousarray(self._document.rgba)
         else:
-            rgba = np.array(self._document.rgba, dtype=np.uint8, copy=True)
-            rgba[:, :, 3] = np.minimum(
+            clamped_alpha = np.minimum(
                 self._result_mask.data, self._document.original_alpha
+            ).astype(np.uint8, copy=False)
+            rgba, _ = apply_edge_refinement(
+                self._document.rgba,
+                clamped_alpha,
+                edge_decontamination=self._edge_decontamination,
+                edge_choke_px=self._edge_choke_px,
+                alpha_cutoff=self._alpha_cutoff,
+                defringe_strength=self._defringe_strength,
             )
+
+        if (
+            self._drawing_overlay_visible
+            and self._drawing_overlay_rgba is not None
+            and self._drawing_overlay_rgba.shape == rgba.shape
+        ):
+            rgba = composite_rgba_over(rgba, self._drawing_overlay_rgba)
 
         self._display_image = QImage(
             rgba.data,
@@ -578,13 +647,43 @@ class ImageCanvas(QWidget):
                 event.accept()
                 return
 
-            if self._interaction_mode in ("brush_restore", "brush_erase"):
+            if self._interaction_mode in ("brush_restore", "brush_erase", "draw_pen", "draw_eraser"):
                 ix, iy = self._mapper.widget_to_image_float(pos.x(), pos.y())
                 self._is_brushing = True
                 self._brush_points = [(ix, iy)]
                 self._brush_last_img_pos = (ix, iy)
                 self._hover_widget_pos = pos
                 self.brush_stroke_started.emit(ix, iy, self._interaction_mode)
+                self.update()
+                event.accept()
+                return
+
+            if self._interaction_mode == "magic_erase":
+                coords = self._mapper.widget_to_pixel_clamped(pos.x(), pos.y())
+                if coords is not None:
+                    self.magic_erase_clicked.emit(coords[0], coords[1])
+                event.accept()
+                return
+
+            if self._interaction_mode == "draw_bucket":
+                coords = self._mapper.widget_to_pixel_clamped(pos.x(), pos.y())
+                if coords is not None:
+                    self.draw_bucket_clicked.emit(coords[0], coords[1])
+                event.accept()
+                return
+
+            if self._interaction_mode == "draw_text":
+                coords = self._mapper.widget_to_pixel_clamped(pos.x(), pos.y())
+                if coords is not None:
+                    self.draw_text_clicked.emit(coords[0], coords[1])
+                event.accept()
+                return
+
+            if self._interaction_mode in ("draw_line", "draw_rectangle", "draw_ellipse"):
+                ix, iy = self._mapper.widget_to_image_float(pos.x(), pos.y())
+                self._is_dragging_shape = True
+                self._shape_start_img_pos = (ix, iy)
+                self._shape_end_img_pos = (ix, iy)
                 self.update()
                 event.accept()
                 return
@@ -630,6 +729,9 @@ class ImageCanvas(QWidget):
                 prev_x, prev_y, ix, iy, self._interaction_mode
             )
             self.update()
+        elif self._is_dragging_shape and self._document is not None:
+            self._shape_end_img_pos = self._mapper.widget_to_image_float(pos.x(), pos.y())
+            self.update()
         elif self._is_dragging_prompt_box and self._document is not None:
             self._drag_current_pos = pos
             self.update()
@@ -646,7 +748,7 @@ class ImageCanvas(QWidget):
                 self.crop_rect_changed.emit(rect)
             self.update()
         elif (
-            self._interaction_mode in ("brush_restore", "brush_erase")
+            self._interaction_mode in ("brush_restore", "brush_erase", "draw_pen", "draw_eraser")
             and self._document is not None
         ):
             self.update()
@@ -684,6 +786,19 @@ class ImageCanvas(QWidget):
             self._brush_points.clear()
             self._brush_last_img_pos = None
             self.brush_stroke_finished.emit(points_tuple, self._interaction_mode)
+            self.update()
+            event.accept()
+            return
+
+        if self._is_dragging_shape and event.button() == Qt.MouseButton.LeftButton:
+            self._is_dragging_shape = False
+            end_pt = self._mapper.widget_to_image_float(pos.x(), pos.y())
+            start_pt = self._shape_start_img_pos or end_pt
+            self._shape_start_img_pos = None
+            self._shape_end_img_pos = None
+            self.draw_shape_finished.emit(
+                start_pt[0], start_pt[1], end_pt[0], end_pt[1], self._interaction_mode
+            )
             self.update()
             event.accept()
             return
@@ -769,12 +884,37 @@ class ImageCanvas(QWidget):
             self._paint_prompt_markers(painter)
 
         if (
-            self._interaction_mode in ("brush_restore", "brush_erase")
+            self._is_dragging_shape
+            and self._shape_start_img_pos is not None
+            and self._shape_end_img_pos is not None
+        ):
+            self._paint_shape_preview(painter)
+
+        if (
+            self._interaction_mode in ("brush_restore", "brush_erase", "draw_pen", "draw_eraser")
             and self._hover_widget_pos is not None
         ):
             self._paint_brush_cursor(painter, self._hover_widget_pos)
 
         painter.end()
+
+    def _paint_shape_preview(self, painter: QPainter) -> None:
+        if self._shape_start_img_pos is None or self._shape_end_img_pos is None:
+            return
+        sx, sy = self._mapper.image_to_widget_float(*self._shape_start_img_pos)
+        ex, ey = self._mapper.image_to_widget_float(*self._shape_end_img_pos)
+        painter.save()
+        painter.setPen(QPen(QColor(255, 80, 80, 220), 2.0, Qt.PenStyle.DashLine))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if self._interaction_mode == "draw_line":
+            painter.drawLine(QPointF(sx, sy), QPointF(ex, ey))
+        else:
+            rect = QRectF(QPointF(sx, sy), QPointF(ex, ey)).normalized()
+            if self._interaction_mode == "draw_rectangle":
+                painter.drawRect(rect)
+            else:
+                painter.drawEllipse(rect)
+        painter.restore()
 
     # ------------------------------------------------------------------
     # Internal helpers
