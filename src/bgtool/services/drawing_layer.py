@@ -108,6 +108,22 @@ class DrawingLayerService:
             new_layer, dirty, "Drawing Eraser" if eraser else "Drawing Pen"
         )
 
+    def commit_layer_rgba(
+        self,
+        new_layer: np.ndarray,
+        dirty_rect: CropRect | None,
+        label: str,
+    ) -> DrawingCommand | None:
+        """Commit a pre-rendered live drawing buffer using its accumulated `dirty_rect`."""
+        cur = self._require_layer()
+        if dirty_rect is None:
+            return None
+        if new_layer.shape != cur.shape or new_layer.dtype != np.uint8:
+            raise ValueError(
+                f"Expected uint8 {cur.shape} layer, got {new_layer.shape} {new_layer.dtype}."
+            )
+        return self._commit_new_layer(new_layer, dirty_rect, label)
+
     def apply_shape(
         self,
         start_pt: tuple[float, float],

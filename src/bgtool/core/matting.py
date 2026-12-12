@@ -107,28 +107,43 @@ def decontaminate_semi_transparent_edges(
     if not np.any(fg_solid):
         return out
 
-    fg_weight = fg_solid.astype(np.float32)
-    rgb_f = rgba[..., :3].astype(np.float32)
+    h, w = alpha.shape
     ksize = max(3, int(radius) * 2 + 1)
+    pad = ksize
 
-    weighted_rgb = rgb_f * fg_weight[..., None]
+    # Restrict Gaussian blur strictly to padded bbox of semi pixels (bit-identical to full-image blur).
+    row_any = np.any(semi, axis=1)
+    col_any = np.any(semi, axis=0)
+    sy0 = max(0, int(np.argmax(row_any)) - pad)
+    sy1 = min(h, int(len(row_any) - np.argmax(row_any[::-1])) + pad)
+    sx0 = max(0, int(np.argmax(col_any)) - pad)
+    sx1 = min(w, int(len(col_any) - np.argmax(col_any[::-1])) + pad)
+
+    fg_roi = fg_solid[sy0:sy1, sx0:sx1]
+    semi_roi = semi[sy0:sy1, sx0:sx1]
+    rgb_roi_f = rgba[sy0:sy1, sx0:sx1, :3].astype(np.float32)
+    fg_weight_roi = fg_roi.astype(np.float32)
+
+    weighted_rgb = rgb_roi_f * fg_weight_roi[..., None]
     blur_rgb = cv2.GaussianBlur(weighted_rgb, (ksize, ksize), 0)
-    blur_w = cv2.GaussianBlur(fg_weight, (ksize, ksize), 0)
+    blur_w = cv2.GaussianBlur(fg_weight_roi, (ksize, ksize), 0)
 
-    valid_w = blur_w > 1e-4
-    target = semi & valid_w
-    if np.any(target):
+    valid_w_roi = blur_w > 1e-4
+    target_roi = semi_roi & valid_w_roi
+    if np.any(target_roi):
         est_rgb_f = np.clip(blur_rgb / (blur_w[..., None] + 1e-5), 0.0, 255.0)
         if strength_clamped < 1.0:
-            blended = rgb_f * (1.0 - strength_clamped) + est_rgb_f * strength_clamped
+            blended = rgb_roi_f * (1.0 - strength_clamped) + est_rgb_f * strength_clamped
             est_rgb = np.clip(np.rint(blended), 0.0, 255.0).astype(np.uint8)
         else:
             est_rgb = np.rint(est_rgb_f).astype(np.uint8)
-        out[target, :3] = est_rgb[target]
+        out[sy0:sy1, sx0:sx1, :3][target_roi] = est_rgb[target_roi]
 
     # Nearest solid foreground fallback if a semi-transparent pixel is farther than `radius`.
-    fallback_target = semi & (~valid_w)
-    if np.any(fallback_target):
+    fallback_roi = semi_roi & (~valid_w_roi)
+    if np.any(fallback_roi):
+        fallback_target = np.zeros((h, w), dtype=bool)
+        fallback_target[sy0:sy1, sx0:sx1] = fallback_roi
         inv_mask = np.where(fg_solid, np.uint8(0), np.uint8(255))
         _, labels = cv2.distanceTransformWithLabels(
             inv_mask, cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL

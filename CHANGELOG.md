@@ -4,6 +4,17 @@
 
 ---
 
+## v1.2.0（2026-12-12，待人工驗收／尚未發布）— 筆刷、去白邊與 GUI 即時預覽效能全面修正
+
+### 本版新增與修改項目
+- **獨立繪畫 `QImage` 快取（R03）**：`ImageCanvas` 建立獨立的 `Format_RGBA8888` `_drawing_qimage`，由 Qt `QPainter` 直接疊加，徹底移除預覽端全圖 NumPy `composite_rgba_over`（`B03/B04` 拖曳耗時從 `847–1081 ms` 降至 `1.18–1.24 ms`）；匯出仍維持無損 NumPy 精確合成。
+- **三檢視模式全面局部 ROI 與區域重繪（R02 / R08）**：`side_by_side`、`result_only` 與 `overlay` 皆改走局部 ROI 更新與 `update(QRect)` 區域重繪（含 DPR 1.5 外擴與游標新舊聯集重繪）、狀態列節流與 Escape/focusOut 筆畫取消保護；消除單次放開 6–10 次重複全圖重建。
+- **非同步單工去白邊協調器與匯出快照隔離（R01 / R04 / R06 / R07）**：新增 `PreviewRefinementCoordinator`（single-flight + latest-wins + 50ms debounce + 單調遞增 `mask_revision` 防過期覆蓋），並新增非阻塞 `_ExportWorker` 確保匯出使用請求當下之權威快照。
+- **多物件局部 ROI 等價合成（R05）**：新增 `MultiObjectRoiCache`、`build_multi_object_roi_cache` 與 `compose_roi_alpha_from_cache`，完整覆蓋 4 種輸出模式與 `REMOVE_SELECTED` 保留背景 ON/OFF，逐像素等價於 `compose_mask_with_warnings`。
+- **驗證報告與測試**：新增多物件 ROI、確定性非同步競態與熱路徑自動化測試（共 204 項全數通過），並產出 [docs/V1.2_VALIDATION.md](docs/V1.2_VALIDATION.md)。
+
+---
+
 ## v1.1.0（2026-12-10）— 可調式去白邊、魔術橡皮擦、非破壞式圖片繪畫與 `Ctrl+Z` 快捷鍵
 
 ### 本版新增與修改項目

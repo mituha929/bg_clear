@@ -211,6 +211,7 @@ class EditHistoryService:
         new_alpha: np.ndarray,
         label: str = "筆刷編輯",
         target_type: EditTargetType | None = None,
+        dirty_rect: CropRect | None = None,
     ) -> EditCommand | None:
         """Record a patch diff from current mask to clamped `new_alpha`; returns None on no-op."""
         orig = self._require_document()
@@ -225,21 +226,52 @@ class EditHistoryService:
                     error_code="UNKNOWN_EDIT_TARGET",
                 )
 
-        clamped = self._validate_and_clamp_alpha(new_alpha)
         cur = self._current_masks[target_id]
-        diff = clamped != cur
-        if not np.any(diff):
-            return None
+        if dirty_rect is not None:
+            if (
+                not isinstance(new_alpha, np.ndarray)
+                or new_alpha.ndim != 2
+                or new_alpha.dtype != np.uint8
+                or new_alpha.shape != (self._height, self._width)
+            ):
+                raise ValueError(
+                    f"Expected uint8 ({self._height}, {self._width}) mask, got {getattr(new_alpha, 'shape', None)}."
+                )
+            rx0, ry0, rx1, ry1 = dirty_rect.as_box()
+            clamped_roi = np.minimum(
+                new_alpha[ry0:ry1, rx0:rx1], orig[ry0:ry1, rx0:rx1]
+            ).astype(np.uint8, copy=False)
+            cur_roi = cur[ry0:ry1, rx0:rx1]
+            diff_roi = clamped_roi != cur_roi
+            if not np.any(diff_roi):
+                return None
+            row_any = np.any(diff_roi, axis=1)
+            col_any = np.any(diff_roi, axis=0)
+            ly0 = int(np.argmax(row_any))
+            ly1 = int(len(row_any) - 1 - np.argmax(row_any[::-1]))
+            lx0 = int(np.argmax(col_any))
+            lx1 = int(len(col_any) - 1 - np.argmax(col_any[::-1]))
+            x0, y0, x1, y1 = rx0 + lx0, ry0 + ly0, rx0 + lx1, ry0 + ly1
+            tight_rect = CropRect(x=x0, y=y0, width=x1 - x0 + 1, height=y1 - y0 + 1)
+            before_patch = cur[y0 : y1 + 1, x0 : x1 + 1].copy()
+            after_patch = clamped_roi[ly0 : ly1 + 1, lx0 : lx1 + 1].copy()
+            cur[y0 : y1 + 1, x0 : x1 + 1] = after_patch
+        else:
+            clamped = self._validate_and_clamp_alpha(new_alpha)
+            diff = clamped != cur
+            if not np.any(diff):
+                return None
+            row_any = np.any(diff, axis=1)
+            col_any = np.any(diff, axis=0)
+            y0 = int(np.argmax(row_any))
+            y1 = int(len(row_any) - 1 - np.argmax(row_any[::-1]))
+            x0 = int(np.argmax(col_any))
+            x1 = int(len(col_any) - 1 - np.argmax(col_any[::-1]))
+            tight_rect = CropRect(x=x0, y=y0, width=x1 - x0 + 1, height=y1 - y0 + 1)
+            before_patch = cur[y0 : y1 + 1, x0 : x1 + 1].copy()
+            after_patch = clamped[y0 : y1 + 1, x0 : x1 + 1].copy()
+            self._current_masks[target_id] = clamped
 
-        ys, xs = np.where(diff)
-        x0 = int(xs.min())
-        x1 = int(xs.max())
-        y0 = int(ys.min())
-        y1 = int(ys.max())
-        dirty_rect = CropRect(x=x0, y=y0, width=x1 - x0 + 1, height=y1 - y0 + 1)
-
-        before_patch = cur[y0 : y1 + 1, x0 : x1 + 1]
-        after_patch = clamped[y0 : y1 + 1, x0 : x1 + 1]
         resolved_type = (
             target_type if target_type is not None else self._target_types[target_id]
         )
@@ -247,13 +279,12 @@ class EditHistoryService:
         cmd = EditCommand(
             target_id=target_id,
             target_type=resolved_type,
-            dirty_rect=dirty_rect,
+            dirty_rect=tight_rect,
             before_patch=before_patch,
             after_patch=after_patch,
             label=label,
         )
 
-        self._current_masks[target_id] = clamped
         self._undo_stack.append(cmd)
         if len(self._undo_stack) > self._max_history:
             del self._undo_stack[: len(self._undo_stack) - self._max_history]

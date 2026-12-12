@@ -24,14 +24,129 @@ def compute_bbox_from_alpha(alpha: np.ndarray) -> CropRect | None:
     """Compute tight integer CropRect enclosing all pixels with `alpha > 0`."""
     if alpha.ndim != 2:
         raise ValueError(f"Expected 2D alpha mask, got shape {alpha.shape}.")
-    ys, xs = np.where(alpha > 0)
-    if ys.size == 0:
+    nonzero = alpha > 0
+    row_any = np.any(nonzero, axis=1)
+    if not np.any(row_any):
         return None
-    x0 = int(xs.min())
-    x1 = int(xs.max())
-    y0 = int(ys.min())
-    y1 = int(ys.max())
+    col_any = np.any(nonzero, axis=0)
+    y0 = int(np.argmax(row_any))
+    y1 = int(len(row_any) - 1 - np.argmax(row_any[::-1]))
+    x0 = int(np.argmax(col_any))
+    x1 = int(len(col_any) - 1 - np.argmax(col_any[::-1]))
     return CropRect(x=x0, y=y0, width=x1 - x0 + 1, height=y1 - y0 + 1)
+
+
+@dataclasses.dataclass(frozen=True)
+class MultiObjectRoiCache:
+    """Precomputed non-target alpha cache for O(ROI) brush preview parity with `compose_mask_with_warnings`."""
+
+    target_id: str
+    mode: MultiObjectOutputMode
+    preserve_original_bg: bool
+    target_selected: bool
+    target_affects_preview: bool
+    other_retained_alpha: np.ndarray
+    other_remove_alpha: np.ndarray
+
+
+def build_multi_object_roi_cache(
+    document: ImageDocument,
+    instances: tuple[ObjectInstance, ...],
+    target_id: str,
+    mode: MultiObjectOutputMode,
+    selected_ids: tuple[str, ...],
+    preserve_original_bg: bool = False,
+) -> MultiObjectRoiCache:
+    """Precompute non-target alpha planes once on brush press matching `compose_mask_with_warnings`."""
+    h, w = document.height, document.width
+    selected_set = set(selected_ids)
+    target_selected = target_id in selected_set
+
+    other_retained = np.zeros((h, w), dtype=np.uint8)
+    other_remove = np.zeros((h, w), dtype=np.uint8)
+
+    if mode == MultiObjectOutputMode.KEEP_ALL:
+        for inst in instances:
+            if inst.instance_id != target_id:
+                other_retained = np.maximum(other_retained, inst.mask.data)
+        target_affects = any(inst.instance_id == target_id for inst in instances)
+    elif mode in (
+        MultiObjectOutputMode.KEEP_SELECTED,
+        MultiObjectOutputMode.EXPORT_INDIVIDUAL,
+    ):
+        for inst in instances:
+            if inst.instance_id != target_id and inst.instance_id in selected_set:
+                other_retained = np.maximum(other_retained, inst.mask.data)
+        target_affects = target_selected and any(
+            inst.instance_id == target_id for inst in instances
+        )
+    elif mode == MultiObjectOutputMode.REMOVE_SELECTED:
+        for inst in instances:
+            if inst.instance_id == target_id:
+                continue
+            if inst.instance_id in selected_set:
+                other_remove = np.maximum(other_remove, inst.mask.data)
+            else:
+                other_retained = np.maximum(other_retained, inst.mask.data)
+        target_exists = any(inst.instance_id == target_id for inst in instances)
+        target_affects = target_exists and (preserve_original_bg or not target_selected)
+    else:
+        raise ValueError(f"Unsupported MultiObjectOutputMode: {mode!r}")
+
+    return MultiObjectRoiCache(
+        target_id=target_id,
+        mode=mode,
+        preserve_original_bg=bool(preserve_original_bg),
+        target_selected=target_selected,
+        target_affects_preview=target_affects,
+        other_retained_alpha=other_retained,
+        other_remove_alpha=other_remove,
+    )
+
+
+def compose_roi_alpha_from_cache(
+    cache: MultiObjectRoiCache,
+    target_alpha: np.ndarray,
+    original_alpha: np.ndarray,
+    dirty_rect: CropRect,
+) -> np.ndarray | None:
+    """Compute exact ROI composed alpha [y0:y1, x0:x1] equivalent to `compose_mask_with_warnings`."""
+    if not cache.target_affects_preview:
+        return None
+
+    x0, y0, x1, y1 = dirty_rect.as_box()
+    orig_roi = original_alpha[y0:y1, x0:x1]
+    tgt_roi = target_alpha[y0:y1, x0:x1]
+
+    if cache.mode in (
+        MultiObjectOutputMode.KEEP_ALL,
+        MultiObjectOutputMode.KEEP_SELECTED,
+        MultiObjectOutputMode.EXPORT_INDIVIDUAL,
+    ):
+        acc = np.maximum(cache.other_retained_alpha[y0:y1, x0:x1], tgt_roi)
+        return np.minimum(acc, orig_roi).astype(np.uint8, copy=False)
+
+    other_ret_roi = cache.other_retained_alpha[y0:y1, x0:x1]
+    if not cache.preserve_original_bg:
+        ret = np.maximum(other_ret_roi, tgt_roi)
+        return np.minimum(ret, orig_roi).astype(np.uint8, copy=False)
+
+    other_rem_roi = cache.other_remove_alpha[y0:y1, x0:x1]
+    if cache.target_selected:
+        rem = np.maximum(other_rem_roi, tgt_roi)
+        ret = other_ret_roi
+    else:
+        rem = other_rem_roi
+        ret = np.maximum(other_ret_roi, tgt_roi)
+
+    ret_clamped = np.minimum(ret, orig_roi).astype(np.uint8, copy=False)
+    attenuated = np.clip(
+        np.rint(orig_roi.astype(np.float32) * (1.0 - rem.astype(np.float32) / 255.0)),
+        0.0,
+        255.0,
+    ).astype(np.uint8)
+    acc = np.maximum(attenuated, ret_clamped)
+    return np.minimum(acc, orig_roi).astype(np.uint8, copy=False)
 
 
 def detect_instance_overlaps(

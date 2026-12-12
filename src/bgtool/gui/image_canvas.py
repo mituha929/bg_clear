@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass
 from enum import Enum
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QImage,
@@ -30,8 +31,6 @@ from bgtool.core.contracts import (
     Mask,
     ObjectInstance,
 )
-from bgtool.core.drawing import composite_rgba_over
-from bgtool.core.matting import apply_edge_refinement
 
 
 class PreviewBackground(str, Enum):
@@ -180,6 +179,14 @@ class CoordinateMapper:
 
         return CropRect(x=left, y=top, width=right - left, height=bottom - top)
 
+    def image_to_widget_float(self, ix: float, iy: float) -> tuple[float, float]:
+        """Convert continuous source-image coords (ix, iy) to logical widget coords."""
+        if not self.has_image():
+            return (0.0, 0.0)
+        left, top, _, _ = self.image_rect()
+        scale = self.effective_scale()
+        return (left + float(ix) * scale, top + float(iy) * scale)
+
     def crop_rect_to_widget_rect(
         self, rect: CropRect
     ) -> tuple[float, float, float, float]:
@@ -222,6 +229,7 @@ class ImageCanvas(QWidget):
     brush_stroke_started = Signal(float, float, str)
     brush_stroke_moved = Signal(float, float, float, float, str)
     brush_stroke_finished = Signal(object, str)
+    brush_stroke_cancelled = Signal(str)
     magic_erase_clicked = Signal(int, int)
     draw_bucket_clicked = Signal(int, int)
     draw_text_clicked = Signal(int, int)
@@ -277,6 +285,8 @@ class ImageCanvas(QWidget):
 
         self._brush_preview_radius: float = 24.0
         self._hover_widget_pos: QPointF | None = None
+        self._last_cursor_rect: QRect = QRect()
+        self._last_hover_emit_ts: float = 0.0
         self._is_brushing: bool = False
         self._brush_points: list[tuple[float, float]] = []
         self._brush_last_img_pos: tuple[float, float] | None = None
@@ -285,9 +295,12 @@ class ImageCanvas(QWidget):
         self._edge_choke_px: float = 0.0
         self._alpha_cutoff: int = 0
         self._defringe_strength: float = 1.0
+        self._refined_rgba: np.ndarray | None = None
 
         self._drawing_overlay_rgba: np.ndarray | None = None
         self._drawing_overlay_visible: bool = True
+        self._drawing_qimage: QImage | None = None
+        self._drawing_has_content: bool = False
         self._is_dragging_shape: bool = False
         self._shape_start_img_pos: tuple[float, float] | None = None
         self._shape_end_img_pos: tuple[float, float] | None = None
@@ -319,7 +332,11 @@ class ImageCanvas(QWidget):
         """Load an ImageDocument into the display-only QImage buffer and reset view."""
         self._document = document
         self._result_mask = None
+        self._refined_rgba = None
         self._overlay_image = None
+        self._drawing_overlay_rgba = None
+        self._drawing_qimage = None
+        self._drawing_has_content = False
         self._crop_rect = None
         self._prompt_points = ()
         self._prompt_box = None
@@ -327,10 +344,12 @@ class ImageCanvas(QWidget):
         self._active_instance_id = None
         self._is_dragging_crop = False
         self._is_dragging_prompt_box = False
+        self._is_dragging_shape = False
         self._is_brushing = False
         self._brush_points.clear()
         self._brush_last_img_pos = None
         self._hover_widget_pos = None
+        self._last_cursor_rect = QRect()
         self._is_panning = False
 
         if document is None:
@@ -406,61 +425,78 @@ class ImageCanvas(QWidget):
         alpha_cutoff: int,
         defringe_strength: float,
     ) -> None:
-        """Update live edge halo refinement preview parameters (non-destructive)."""
+        """Store current edge refinement parameters without blocking the GUI thread."""
         self._edge_decontamination = edge_decontamination
         self._edge_choke_px = float(edge_choke_px)
         self._alpha_cutoff = int(alpha_cutoff)
         self._defringe_strength = float(defringe_strength)
+        if (
+            edge_decontamination == EdgeDecontaminationMode.OFF
+            and self._edge_choke_px <= 0.0
+            and self._alpha_cutoff <= 0
+            and self._refined_rgba is not None
+        ):
+            self._refined_rgba = None
+            self._rebuild_display_image()
+            self.update()
+
+    def set_refined_preview(self, refined_rgba: np.ndarray | None) -> None:
+        """Apply a precomputed refined RGBA preview buffer (computed off the GUI thread)."""
+        self._refined_rgba = refined_rgba
         self._rebuild_display_image()
         self.update()
 
     def set_drawing_overlay(
-        self, overlay_rgba: np.ndarray | None, visible: bool = True
+        self,
+        overlay_rgba: np.ndarray | None,
+        visible: bool = True,
+        has_content: bool | None = None,
     ) -> None:
-        """Set the non-destructive drawing overlay buffer for live canvas preview."""
+        """Update the independent drawing overlay QImage without rebuilding the base cutout."""
         self._drawing_overlay_rgba = overlay_rgba
         self._drawing_overlay_visible = bool(visible)
-        self._rebuild_display_image()
+        if overlay_rgba is None or self._document is None:
+            self._drawing_qimage = None
+            self._drawing_has_content = False
+        else:
+            non_empty = (
+                bool(has_content)
+                if has_content is not None
+                else bool(np.any(overlay_rgba[:, :, 3] > 0))
+            )
+            self._drawing_has_content = non_empty
+            if not non_empty:
+                self._drawing_qimage = None
+            else:
+                contig = np.ascontiguousarray(overlay_rgba, dtype=np.uint8)
+                self._drawing_qimage = QImage(
+                    contig.data,
+                    self._document.width,
+                    self._document.height,
+                    self._document.width * 4,
+                    QImage.Format.Format_RGBA8888,
+                ).copy()
         self.update()
 
     def _rebuild_display_image(self) -> None:
-        """Rebuild the display-only QImage from document.rgba, result mask, edge refinement, and drawing layer."""
+        """Rebuild the display-only QImage from document.rgba, raw mask, or async refined cache."""
         if self._document is None:
             self._display_image = None
             return
 
-        # Display buffer only: NEVER used for export.
+        # Display buffer only: NEVER runs heavy full-image filters synchronously and NEVER used for export.
         if self._result_mask is None:
             rgba = np.ascontiguousarray(self._document.rgba)
         elif (
-            self._edge_decontamination == EdgeDecontaminationMode.OFF
-            and self._edge_choke_px <= 0.0
-            and self._alpha_cutoff <= 0
+            self._refined_rgba is not None
+            and self._refined_rgba.shape == self._document.rgba.shape
         ):
+            rgba = np.ascontiguousarray(self._refined_rgba)
+        else:
             rgba = np.array(self._document.rgba, dtype=np.uint8, copy=True)
             rgba[:, :, 3] = np.minimum(
                 self._result_mask.data, self._document.original_alpha
             )
-        else:
-            clamped_alpha = np.minimum(
-                self._result_mask.data, self._document.original_alpha
-            ).astype(np.uint8, copy=False)
-            rgba, _ = apply_edge_refinement(
-                self._document.rgba,
-                clamped_alpha,
-                edge_decontamination=self._edge_decontamination,
-                edge_choke_px=self._edge_choke_px,
-                alpha_cutoff=self._alpha_cutoff,
-                defringe_strength=self._defringe_strength,
-            )
-
-        if (
-            self._drawing_overlay_visible
-            and self._drawing_overlay_rgba is not None
-            and self._drawing_overlay_rgba.shape == rgba.shape
-            and np.any(self._drawing_overlay_rgba[:, :, 3] > 0)
-        ):
-            rgba = composite_rgba_over(rgba, self._drawing_overlay_rgba)
 
         self._display_image = QImage(
             rgba.data,
@@ -470,22 +506,79 @@ class ImageCanvas(QWidget):
             QImage.Format.Format_RGBA8888,
         ).copy()
 
-    def _display_image_view(self) -> np.ndarray | None:
-        if self._display_image is None or self._document is None:
+    @staticmethod
+    def _qimage_rgba_view(qimg: QImage | None, width: int, height: int) -> np.ndarray | None:
+        if qimg is None or qimg.isNull() or qimg.width() != width or qimg.height() != height:
             return None
-        h = self._document.height
-        w = self._document.width
-        bpl = self._display_image.bytesPerLine()
-        buf = np.frombuffer(self._display_image.bits(), dtype=np.uint8, count=h * bpl)
-        return buf.reshape((h, bpl))[:, : w * 4].reshape((h, w, 4))
+        if qimg.format() != QImage.Format.Format_RGBA8888:
+            return None
+        bpl = qimg.bytesPerLine()
+        expected_stride = width * 4
+        if bpl < expected_stride:
+            return None
+        buf = np.frombuffer(qimg.bits(), dtype=np.uint8, count=height * bpl)
+        return buf.reshape((height, bpl))[:, :expected_stride].reshape((height, width, 4))
+
+    def _display_image_view(self) -> np.ndarray | None:
+        if self._document is None:
+            return None
+        return self._qimage_rgba_view(
+            self._display_image, self._document.width, self._document.height
+        )
+
+    def _image_rect_to_widget_qrect(self, rect: CropRect, pad_px: int = 3) -> QRect:
+        self._sync_mapper_viewport()
+        sx, sy = self._mapper.image_to_widget_float(float(rect.x), float(rect.y))
+        ex, ey = self._mapper.image_to_widget_float(
+            float(rect.x + rect.width), float(rect.y + rect.height)
+        )
+        x0 = max(0, int(math.floor(min(sx, ex))) - pad_px)
+        y0 = max(0, int(math.floor(min(sy, ey))) - pad_px)
+        x1 = min(self.width(), int(math.ceil(max(sx, ex))) + pad_px)
+        y1 = min(self.height(), int(math.ceil(max(sy, ey))) + pad_px)
+        if x1 <= x0 or y1 <= y0:
+            return QRect()
+        return QRect(x0, y0, x1 - x0, y1 - y0)
+
+    def _cursor_widget_qrect(self, pos: QPointF | None) -> QRect:
+        if (
+            pos is None
+            or self._document is None
+            or self._interaction_mode
+            not in ("brush_restore", "brush_erase", "draw_pen", "draw_eraser")
+        ):
+            return QRect()
+        r = max(1.0, self._brush_preview_radius * self._mapper.effective_scale())
+        pad = int(math.ceil(r)) + 6
+        cx = int(round(pos.x()))
+        cy = int(round(pos.y()))
+        return QRect(cx - pad, cy - pad, pad * 2 + 1, pad * 2 + 1).intersected(
+            self.rect()
+        )
+
+    def _update_cursor_region(self, extra_rect: QRect | None = None) -> None:
+        new_cursor = self._cursor_widget_qrect(self._hover_widget_pos)
+        dirty = self._last_cursor_rect.united(new_cursor)
+        if extra_rect is not None and not extra_rect.isEmpty():
+            dirty = dirty.united(extra_rect)
+        self._last_cursor_rect = new_cursor
+        if not dirty.isEmpty():
+            self.update(dirty)
+
+    def _update_image_roi(self, dirty_rect: CropRect | None) -> None:
+        if dirty_rect is None:
+            self._update_cursor_region()
+            return
+        roi_wrect = self._image_rect_to_widget_qrect(dirty_rect)
+        self._update_cursor_region(roi_wrect)
 
     def update_live_mask_roi(self, mask: Mask, dirty_rect: CropRect | None) -> None:
-        """Fast partial-ROI update during live brush drag (avoids full-image copies/filters)."""
+        """Fast partial-ROI update during live brush drag (retains untouched refined pixels)."""
         self._result_mask = mask
         if self._document is None:
             return
         if dirty_rect is None:
-            self.update()
+            self._update_cursor_region()
             return
         view = self._display_image_view()
         if view is None:
@@ -494,46 +587,75 @@ class ImageCanvas(QWidget):
             return
 
         x0, y0, x1, y1 = dirty_rect.as_box()
-        roi_rgba = np.array(self._document.rgba[y0:y1, x0:x1], dtype=np.uint8, copy=True)
-        roi_rgba[:, :, 3] = np.minimum(
+        view[y0:y1, x0:x1, :3] = self._document.rgba[y0:y1, x0:x1, :3]
+        view[y0:y1, x0:x1, 3] = np.minimum(
             mask.data[y0:y1, x0:x1], self._document.original_alpha[y0:y1, x0:x1]
         )
-        if (
-            self._drawing_overlay_visible
-            and self._drawing_overlay_rgba is not None
-            and self._drawing_overlay_rgba.shape == self._document.rgba.shape
-        ):
-            roi_overlay = self._drawing_overlay_rgba[y0:y1, x0:x1]
-            if np.any(roi_overlay[:, :, 3] > 0):
-                roi_rgba = composite_rgba_over(roi_rgba, roi_overlay)
-        view[y0:y1, x0:x1] = roi_rgba
-        self.update()
+        self._update_image_roi(dirty_rect)
+
+    def update_live_overlay_roi(
+        self,
+        mask_data: np.ndarray,
+        dirty_rect: CropRect | None,
+        color: tuple[int, int, int, int] = (230, 50, 180, 120),
+    ) -> None:
+        """Fast partial-ROI update for overlay mask view mode during brush drag."""
+        if self._document is None:
+            return
+        view = self._qimage_rgba_view(
+            self._overlay_image, self._document.width, self._document.height
+        )
+        if view is None:
+            self.set_overlay_mask((mask_data > 0).astype(np.uint8), color=color)
+            return
+        if dirty_rect is None:
+            self._update_cursor_region()
+            return
+
+        x0, y0, x1, y1 = dirty_rect.as_box()
+        roi_mask = mask_data[y0:y1, x0:x1] > 0
+        roi_view = view[y0:y1, x0:x1]
+        roi_view[:] = 0
+        if np.any(roi_mask):
+            roi_view[roi_mask] = np.array(color, dtype=np.uint8)
+        self._update_image_roi(dirty_rect)
 
     def update_live_drawing_roi(
         self, overlay_rgba: np.ndarray, dirty_rect: CropRect | None
     ) -> None:
-        """Fast partial-ROI update during live drawing stroke drag."""
+        """Fast partial-ROI update onto independent `_drawing_qimage` without touching base cutout."""
         self._drawing_overlay_rgba = overlay_rgba
-        if self._document is None or not self._drawing_overlay_visible:
+        if self._document is None:
+            return
+        if not self._drawing_overlay_visible:
             return
         if dirty_rect is None:
-            self.update()
+            self._update_cursor_region()
             return
-        view = self._display_image_view()
+
+        if (
+            self._drawing_qimage is None
+            or self._drawing_qimage.width() != self._document.width
+            or self._drawing_qimage.height() != self._document.height
+        ):
+            self._drawing_qimage = QImage(
+                self._document.width,
+                self._document.height,
+                QImage.Format.Format_RGBA8888,
+            )
+            self._drawing_qimage.fill(Qt.GlobalColor.transparent)
+
+        view = self._qimage_rgba_view(
+            self._drawing_qimage, self._document.width, self._document.height
+        )
         if view is None:
-            self._rebuild_display_image()
-            self.update()
+            self.set_drawing_overlay(overlay_rgba, visible=True)
             return
 
         x0, y0, x1, y1 = dirty_rect.as_box()
-        roi_base = np.array(self._document.rgba[y0:y1, x0:x1], dtype=np.uint8, copy=True)
-        if self._result_mask is not None:
-            roi_base[:, :, 3] = np.minimum(
-                self._result_mask.data[y0:y1, x0:x1],
-                self._document.original_alpha[y0:y1, x0:x1],
-            )
-        view[y0:y1, x0:x1] = composite_rgba_over(roi_base, overlay_rgba[y0:y1, x0:x1])
-        self.update()
+        view[y0:y1, x0:x1] = overlay_rgba[y0:y1, x0:x1]
+        self._drawing_has_content = True
+        self._update_image_roi(dirty_rect)
 
     def set_preview_background(
         self, background: PreviewBackground, custom_color: QColor | None = None
@@ -578,14 +700,31 @@ class ImageCanvas(QWidget):
             raise ValueError(
                 f"Unsupported interaction mode {mode!r}; expected one of {self._VALID_INTERACTION_MODES}."
             )
+        if self._is_brushing:
+            prev_mode = self._interaction_mode
+            self._cancel_active_interactions(emit_brush_cancel=True, cancelled_mode=prev_mode)
+        else:
+            self._cancel_active_interactions(emit_brush_cancel=False)
         self._interaction_mode = mode
+        self._update_cursor()
+        self.update()
+
+    def _cancel_active_interactions(
+        self, *, emit_brush_cancel: bool = True, cancelled_mode: str | None = None
+    ) -> None:
+        was_brushing = self._is_brushing
+        mode_to_emit = cancelled_mode if cancelled_mode is not None else self._interaction_mode
         self._is_dragging_crop = False
         self._is_dragging_prompt_box = False
+        self._is_dragging_shape = False
+        self._shape_start_img_pos = None
+        self._shape_end_img_pos = None
         self._is_brushing = False
         self._brush_points.clear()
         self._brush_last_img_pos = None
-        self._update_cursor()
-        self.update()
+        self._is_panning = False
+        if emit_brush_cancel and was_brushing:
+            self.brush_stroke_cancelled.emit(mode_to_emit)
 
     def interaction_mode(self) -> str:
         """Return the active left-mouse interaction mode."""
@@ -670,7 +809,23 @@ class ImageCanvas(QWidget):
             self._update_cursor()
             event.accept()
             return
+        if event.key() == Qt.Key.Key_Escape and (
+            self._is_brushing or self._is_dragging_shape or self._is_dragging_prompt_box or self._is_dragging_crop
+        ):
+            self._cancel_active_interactions(emit_brush_cancel=True)
+            self._update_cursor()
+            self.update()
+            event.accept()
+            return
         super().keyPressEvent(event)
+
+    def focusOutEvent(self, event) -> None:  # type: ignore[override]
+        self._space_pressed = False
+        if self._is_brushing or self._is_panning or self._is_dragging_shape:
+            self._cancel_active_interactions(emit_brush_cancel=True)
+            self._update_cursor()
+            self.update()
+        super().focusOutEvent(event)
 
     def keyReleaseEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
@@ -728,8 +883,9 @@ class ImageCanvas(QWidget):
                 self._brush_points = [(ix, iy)]
                 self._brush_last_img_pos = (ix, iy)
                 self._hover_widget_pos = pos
+                self._emit_hover_pixel(pos, force=True)
                 self.brush_stroke_started.emit(ix, iy, self._interaction_mode)
-                self.update()
+                self._update_cursor_region()
                 event.accept()
                 return
 
@@ -803,7 +959,7 @@ class ImageCanvas(QWidget):
             self.brush_stroke_moved.emit(
                 prev_x, prev_y, ix, iy, self._interaction_mode
             )
-            self.update()
+            self._update_cursor_region()
         elif self._is_dragging_shape and self._document is not None:
             self._shape_end_img_pos = self._mapper.widget_to_image_float(pos.x(), pos.y())
             self.update()
@@ -826,9 +982,9 @@ class ImageCanvas(QWidget):
             self._interaction_mode in ("brush_restore", "brush_erase", "draw_pen", "draw_eraser")
             and self._document is not None
         ):
-            self.update()
+            self._update_cursor_region()
 
-        self._emit_hover_pixel(pos)
+        self._emit_hover_pixel(pos, force=not self._is_brushing)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
@@ -860,8 +1016,9 @@ class ImageCanvas(QWidget):
             self._is_brushing = False
             self._brush_points.clear()
             self._brush_last_img_pos = None
+            self._emit_hover_pixel(pos, force=True)
             self.brush_stroke_finished.emit(points_tuple, self._interaction_mode)
-            self.update()
+            self._update_cursor_region()
             event.accept()
             return
 
@@ -911,8 +1068,8 @@ class ImageCanvas(QWidget):
 
     def leaveEvent(self, event) -> None:  # type: ignore[override]
         self._hover_widget_pos = None
-        if self._interaction_mode in ("brush_restore", "brush_erase"):
-            self.update()
+        if self._interaction_mode in ("brush_restore", "brush_erase", "draw_pen", "draw_eraser"):
+            self._update_cursor_region()
         self.hover_left.emit()
         super().leaveEvent(event)
 
@@ -941,6 +1098,13 @@ class ImageCanvas(QWidget):
 
         # Draw display-only QImage onto logical widget rect.
         painter.drawImage(img_qrect, self._display_image)
+
+        if (
+            self._drawing_overlay_visible
+            and self._drawing_has_content
+            and self._drawing_qimage is not None
+        ):
+            painter.drawImage(img_qrect, self._drawing_qimage)
 
         if self._overlay_image is not None:
             painter.drawImage(img_qrect, self._overlay_image)
@@ -1024,9 +1188,16 @@ class ImageCanvas(QWidget):
         self.viewport_changed.emit()
         self.update()
 
-    def _emit_hover_pixel(self, pos: QPointF) -> None:
+    def _emit_hover_pixel(self, pos: QPointF, *, force: bool = True) -> None:
         if self._document is None:
             return
+        if not force:
+            now = time.monotonic()
+            if (now - self._last_hover_emit_ts) < 0.065:
+                return
+            self._last_hover_emit_ts = now
+        else:
+            self._last_hover_emit_ts = time.monotonic()
         coords = self._mapper.widget_to_pixel_clamped(pos.x(), pos.y())
         if coords is None:
             self.hover_left.emit()

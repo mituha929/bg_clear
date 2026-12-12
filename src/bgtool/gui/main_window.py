@@ -49,6 +49,7 @@ from bgtool.core.contracts import (
     CropRect,
     DevicePreference,
     DiagnosticWarning,
+    EdgeDecontaminationMode,
     ExportService,
     ImageDocument,
     ImageIOService,
@@ -67,6 +68,9 @@ from bgtool.core.contracts import (
 )
 from bgtool.core.instances import (
     DefaultInstanceService,
+    MultiObjectRoiCache,
+    build_multi_object_roi_cache,
+    compose_roi_alpha_from_cache,
     compute_bbox_from_alpha,
     detect_instance_overlaps,
 )
@@ -78,6 +82,11 @@ from bgtool.gui.image_canvas import ImageCanvas, PreviewBackground
 from bgtool.gui.object_list_panel import ObjectListPanel
 from bgtool.gui.segmentation_panel import SegmentationPanel
 from bgtool.services.drawing_layer import DrawingLayerService
+from bgtool.services.preview_refinement import (
+    PreviewRefinementCoordinator,
+    RefinementKey,
+    RefinementRequest,
+)
 from bgtool.services.batch_service import (
     BatchCancellationToken,
     BatchConfig,
@@ -469,11 +478,56 @@ def _resolve_symbol(module_candidates: tuple[str, ...], symbol_name: str) -> Any
     )
 
 
+class _ExportWorker(QObject):
+    """Background QObject worker running authoritative lossless PNG export off GUI thread."""
+
+    succeeded = Signal(int, object, object)
+    failed = Signal(int, object)
+    finished = Signal()
+
+    def __init__(
+        self,
+        export_id: int,
+        exporter: ExportService,
+        document: ImageDocument,
+        mask: Mask | None,
+        config: OutputConfig,
+        instances: tuple[ObjectInstance, ...],
+        drawing_overlay: np.ndarray | None,
+    ) -> None:
+        super().__init__()
+        self._export_id = int(export_id)
+        self._exporter = exporter
+        self._document = document
+        self._mask = mask
+        self._config = config
+        self._instances = instances
+        self._drawing_overlay = drawing_overlay
+
+    @Slot()
+    def run(self) -> None:
+        kwargs: dict[str, Any] = {"instances": self._instances}
+        if self._drawing_overlay is not None:
+            kwargs["drawing_overlay"] = self._drawing_overlay
+        try:
+            output_paths, manifest_path = self._exporter.export(
+                self._document, self._mask, self._config, **kwargs
+            )
+        except Exception as exc:
+            self.failed.emit(self._export_id, exc)
+        else:
+            self.succeeded.emit(self._export_id, output_paths, manifest_path)
+        finally:
+            self.finished.emit()
+
+
 class MainWindow(QMainWindow):
     """Primary desktop window integrating dual canvases, crop, AI segmentation, and multi-object tools."""
 
     document_loaded = Signal(object)
     load_failed = Signal(object)
+    export_finished = Signal(object)
+    export_failed = Signal(object)
     segmentation_finished = Signal(object)
     segmentation_failed = Signal(object)
     segmentation_cancelled = Signal()
@@ -552,11 +606,25 @@ class MainWindow(QMainWindow):
         self._live_stroke_mask: np.ndarray | None = None
         self._live_stroke_before: np.ndarray | None = None
         self._live_stroke_mode: BrushMode | None = None
+        self._live_stroke_dirty_rect: CropRect | None = None
+        self._live_roi_cache: MultiObjectRoiCache | None = None
+        self._live_composed_alpha: np.ndarray | None = None
         self._live_draw_layer: np.ndarray | None = None
+        self._live_draw_dirty_rect: CropRect | None = None
         self._live_draw_points: list[tuple[float, float]] = []
         self._last_edit_domain: str = "mask"
         self._pending_preserve_manual_edits: bool = False
         self._syncing_interaction_mode: bool = False
+
+        # v1.2 Monotonic revision, async edge refinement, and lazy canvas drawing sync
+        self._mask_revision: int = 0
+        self._export_seq: int = 0
+        self._refinement_coordinator = PreviewRefinementCoordinator(self, debounce_ms=50)
+        self._cached_refined_key: RefinementKey | None = None
+        self._cached_refined_rgba: np.ndarray | None = None
+        self._cached_refined_alpha: np.ndarray | None = None
+        self._canvas_drawing_synced: bool = True
+        self._result_canvas_drawing_synced: bool = True
 
         # M7 Batch state
         self._active_batch_run_id: str | None = None
@@ -722,7 +790,7 @@ class MainWindow(QMainWindow):
         self.optional_p2_action.triggered.connect(self.open_optional_p2_dialog)
         self.undo_action.triggered.connect(self.undo)
         self.redo_action.triggered.connect(self.redo)
-        self.export_action.triggered.connect(lambda: self.export_image())
+        self.export_action.triggered.connect(lambda: self.export_image_async())
 
         self.bg_combo.currentIndexChanged.connect(self._on_bg_combo_changed)
         self.bg_combo.activated.connect(self._on_bg_combo_activated)
@@ -735,6 +803,7 @@ class MainWindow(QMainWindow):
             canvas.brush_stroke_started.connect(self._on_brush_stroke_started)
             canvas.brush_stroke_moved.connect(self._on_brush_stroke_moved)
             canvas.brush_stroke_finished.connect(self._on_brush_stroke_finished)
+            canvas.brush_stroke_cancelled.connect(self._on_brush_stroke_cancelled)
             canvas.magic_erase_clicked.connect(self._on_magic_erase_clicked)
             canvas.draw_bucket_clicked.connect(self._on_draw_bucket_clicked)
             canvas.draw_text_clicked.connect(self._on_draw_text_clicked)
@@ -751,14 +820,17 @@ class MainWindow(QMainWindow):
         )
 
         self.crop_panel.crop_rect_changed.connect(self._on_crop_panel_changed)
-        self.crop_panel.export_requested.connect(lambda: self.export_image())
+        self.crop_panel.export_requested.connect(lambda: self.export_image_async())
 
         self.segmentation_panel.run_requested.connect(self.run_segmentation)
         self.segmentation_panel.cancel_requested.connect(self.cancel_segmentation)
         self.segmentation_panel.view_mode_changed.connect(self._apply_view_mode)
         self.segmentation_panel.edge_refinement_changed.connect(
-            self._refresh_edge_refinement_preview
+            self._on_edge_refinement_changed
         )
+
+        self._refinement_coordinator.refinement_ready.connect(self._on_refinement_ready)
+        self._refinement_coordinator.refinement_failed.connect(self._on_refinement_failed)
 
         # Multi-object & prompt panel wiring
         self.object_list_panel.active_instance_changed.connect(
@@ -777,7 +849,7 @@ class MainWindow(QMainWindow):
         self.object_list_panel.prompt_submit_requested.connect(self.submit_prompt)
         self.object_list_panel.prompt_clear_requested.connect(self.clear_prompts)
         self.object_list_panel.output_options_changed.connect(
-            self._refresh_instances_and_preview
+            self._on_output_options_changed
         )
 
         # Manual brush panel wiring
@@ -1052,12 +1124,17 @@ class MainWindow(QMainWindow):
         self._prompt_box = None
         self._sync_prompt_ui()
 
+    def _bump_mask_revision(self) -> int:
+        self._mask_revision += 1
+        return self._mask_revision
+
     def undo(self) -> EditCommand | None:
         """Undo the latest manual mask edit command."""
         cmd = self._edit_history.undo()
         if cmd is None:
             return None
         self._last_edit_domain = "mask"
+        self._bump_mask_revision()
         self._sync_state_from_edit_history(cmd.target_id)
         self.status_msg_label.setText(f"已復原：{cmd.label}")
         return cmd
@@ -1068,6 +1145,7 @@ class MainWindow(QMainWindow):
         if cmd is None:
             return None
         self._last_edit_domain = "mask"
+        self._bump_mask_revision()
         self._sync_state_from_edit_history(cmd.target_id)
         self.status_msg_label.setText(f"已重做：{cmd.label}")
         return cmd
@@ -1139,6 +1217,7 @@ class MainWindow(QMainWindow):
         target_id = self._ensure_brush_target_in_history(self._brush_target_id)
         cmd = self._edit_history.reset_to_base(target_id)
         if cmd is not None:
+            self._bump_mask_revision()
             self._sync_state_from_edit_history(target_id)
             self.status_msg_label.setText("已重設回模型基準遮罩")
         return cmd
@@ -1167,12 +1246,26 @@ class MainWindow(QMainWindow):
             return "clear"
         return "cancel"
 
-    def export_image(
+    def _finalize_pending_live_stroke(self) -> None:
+        """Ensure any half-finished brush/drawing stroke is committed before snapshot capture."""
+        if self._live_stroke_mask is not None:
+            mode_str = (
+                "brush_restore"
+                if self._live_stroke_mode == BrushMode.RESTORE
+                else "brush_erase"
+            )
+            self._on_brush_stroke_finished((), mode_str)
+        elif self._live_draw_layer is not None:
+            mode_str = self.drawing_panel.tool_mode()
+            if mode_str not in ("draw_pen", "draw_eraser"):
+                mode_str = "draw_pen"
+            self._on_brush_stroke_finished(tuple(self._live_draw_points), mode_str)
+
+    def _capture_export_snapshot(
         self,
-        output_dir: Path | None = None,
-        include_mask: bool = True,
-    ) -> tuple[Path, ...] | None:
-        """Validate crop state and export via ExportService (never from display QImage)."""
+        output_dir: Path | None,
+        include_mask: bool,
+    ) -> tuple[ImageDocument, Mask | None, OutputConfig, tuple[ObjectInstance, ...], np.ndarray | None] | None:
         if self._document is None:
             self.status_msg_label.setText("匯出失敗：尚未載入圖片")
             return None
@@ -1181,6 +1274,8 @@ class MainWindow(QMainWindow):
             err = self.crop_panel.validation_error() or "裁切參數無效"
             self.status_msg_label.setText(f"匯出已阻擋：{err}")
             return None
+
+        self._finalize_pending_live_stroke()
 
         if output_dir is None:
             chosen = QFileDialog.getExistingDirectory(
@@ -1212,15 +1307,30 @@ class MainWindow(QMainWindow):
         )
 
         if not include_mask:
-            mask = None
+            mask: Mask | None = None
             instances: tuple[ObjectInstance, ...] = ()
         elif self._instances:
-            mask = (
+            raw_mask = (
                 None
                 if mode == MultiObjectOutputMode.EXPORT_INDIVIDUAL
                 else self._composed_mask
             )
-            instances = self._instances
+            if raw_mask is not None:
+                m_copy = np.ascontiguousarray(raw_mask.data.copy())
+                m_copy.flags.writeable = False
+                mask = Mask(data=m_copy, source=raw_mask.source)
+            else:
+                mask = None
+            instances = tuple(
+                dataclasses.replace(
+                    inst,
+                    mask=Mask(
+                        data=np.ascontiguousarray(inst.mask.data.copy()),
+                        source=inst.mask.source,
+                    ),
+                )
+                for inst in self._instances
+            )
         elif (
             self._segmentation_result is None
             and not self._edit_history.has_manual_edits()
@@ -1232,23 +1342,42 @@ class MainWindow(QMainWindow):
                 self._edit_history.has_target(COMPOSITE_TARGET_ID)
                 and self._edit_history.has_manual_edits(COMPOSITE_TARGET_ID)
             ):
+                m_copy = np.ascontiguousarray(
+                    self._edit_history.get_mask(COMPOSITE_TARGET_ID)
+                )
+                m_copy.flags.writeable = False
+                mask = Mask(data=m_copy, source="manual_edit")
+            elif self._segmentation_result is not None:
+                m_copy = np.ascontiguousarray(
+                    self._segmentation_result.composite_mask.data.copy()
+                )
+                m_copy.flags.writeable = False
                 mask = Mask(
-                    data=self._edit_history.get_mask(COMPOSITE_TARGET_ID),
-                    source="manual_edit",
+                    data=m_copy,
+                    source=self._segmentation_result.composite_mask.source,
                 )
             else:
-                mask = (
-                    self._segmentation_result.composite_mask
-                    if self._segmentation_result is not None
-                    else None
-                )
+                mask = None
             instances = ()
 
-        drawing_overlay = (
-            self._drawing_layer.get_layer_rgba()
-            if config.include_drawing_layer and self._drawing_layer.has_strokes
-            else None
-        )
+        if config.include_drawing_layer and self._drawing_layer.has_strokes:
+            drawing_overlay = np.ascontiguousarray(self._drawing_layer.get_layer_rgba())
+            drawing_overlay.flags.writeable = False
+        else:
+            drawing_overlay = None
+
+        return (self._document, mask, config, instances, drawing_overlay)
+
+    def export_image(
+        self,
+        output_dir: Path | None = None,
+        include_mask: bool = True,
+    ) -> tuple[Path, ...] | None:
+        """Validate crop state and export synchronously from authoritative snapshots (never from GUI QImage)."""
+        snap = self._capture_export_snapshot(output_dir, include_mask)
+        if snap is None:
+            return None
+        document, mask, config, instances, drawing_overlay = snap
 
         export_kwargs: dict[str, Any] = {"instances": instances}
         if drawing_overlay is not None:
@@ -1256,7 +1385,7 @@ class MainWindow(QMainWindow):
 
         try:
             output_paths, manifest_path = self._exporter.export(
-                self._document,
+                document,
                 mask,
                 config,
                 **export_kwargs,
@@ -1264,16 +1393,75 @@ class MainWindow(QMainWindow):
         except BgToolError as exc:
             QMessageBox.warning(self, "匯出失敗", str(exc))
             self.status_msg_label.setText(f"匯出失敗：{exc}")
+            self.export_failed.emit(exc)
             return None
         except Exception as exc:
             QMessageBox.warning(self, "匯出失敗", f"發生未預期錯誤：{exc}")
             self.status_msg_label.setText(f"匯出失敗：{exc}")
+            self.export_failed.emit(exc)
             return None
 
         self._last_manifest_path = manifest_path
         names = ", ".join(p.name for p in output_paths)
         self.status_msg_label.setText(f"已匯出：{names}")
+        self.export_finished.emit(output_paths)
         return output_paths
+
+    def export_image_async(
+        self,
+        output_dir: Path | None = None,
+        include_mask: bool = True,
+    ) -> int | None:
+        """Capture authoritative snapshot at request time and run export off the GUI thread."""
+        snap = self._capture_export_snapshot(output_dir, include_mask)
+        if snap is None:
+            return None
+        document, mask, config, instances, drawing_overlay = snap
+
+        self._export_seq += 1
+        export_id = self._export_seq
+        self.status_msg_label.setText("正在準備精確匯出...")
+
+        thread = QThread()
+        worker = _ExportWorker(
+            export_id,
+            self._exporter,
+            document,
+            mask,
+            config,
+            instances,
+            drawing_overlay,
+        )
+        worker.moveToThread(thread)
+        pair = (thread, worker)
+        self._active_workers.append(pair)
+
+        worker.succeeded.connect(self._on_export_succeeded)
+        worker.failed.connect(self._on_export_failed)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(lambda: self._cleanup_worker(pair))
+        thread.finished.connect(thread.deleteLater)
+        thread.started.connect(worker.run)
+        thread.start()
+        return export_id
+
+    @Slot(int, object, object)
+    def _on_export_succeeded(
+        self, export_id: int, output_paths: tuple[Path, ...], manifest_path: Path | None
+    ) -> None:
+        del export_id
+        self._last_manifest_path = manifest_path
+        names = ", ".join(p.name for p in output_paths)
+        self.status_msg_label.setText(f"已匯出：{names}")
+        self.export_finished.emit(output_paths)
+
+    @Slot(int, object)
+    def _on_export_failed(self, export_id: int, exc: Exception) -> None:
+        del export_id
+        QMessageBox.warning(self, "匯出失敗", str(exc))
+        self.status_msg_label.setText(f"匯出失敗：{exc}")
+        self.export_failed.emit(exc)
 
     # ------------------------------------------------------------------
     # Lazy Engine Initialization
@@ -1752,10 +1940,8 @@ class MainWindow(QMainWindow):
 
         if added:
             self._active_instance_id = added[0].instance_id
+            self._bump_mask_revision()
             self._refresh_instances_and_preview()
-            self._refresh_brush_panel()
-        self._refresh_drawing_preview()
-        self._refresh_edge_refinement_preview()
         return tuple(added)
 
     def run_text_segmentation(
@@ -2128,16 +2314,27 @@ class MainWindow(QMainWindow):
         self._live_stroke_mask = None
         self._live_stroke_before = None
         self._live_stroke_mode = None
+        self._live_roi_cache = None
+        self._live_composed_alpha = None
         self._pending_preserve_manual_edits = False
         self._brush_target_id = COMPOSITE_TARGET_ID
+
+        self._refinement_coordinator.invalidate()
+        self._cached_refined_key = None
+        self._cached_refined_rgba = None
+        self._cached_refined_alpha = None
+        self._bump_mask_revision()
 
         self._document = document
         self._document_version += 1
         self._edit_history.reset_for_document(document)
         self._drawing_layer.reset_for_document(document)
         self._live_draw_layer = None
+        self._live_draw_dirty_rect = None
         self._live_draw_points.clear()
         self._last_edit_domain = "mask"
+        self._canvas_drawing_synced = False
+        self._result_canvas_drawing_synced = False
 
         self.canvas.set_document(document)
         self.result_canvas.set_document(document)
@@ -2150,15 +2347,15 @@ class MainWindow(QMainWindow):
         if self._optional_p2_dialog is not None:
             self._optional_p2_dialog.set_document(document)
             self._optional_p2_dialog.set_running(False)
-        self._refresh_brush_panel()
-        self._refresh_drawing_preview()
-        self._refresh_edge_refinement_preview()
 
         self.run_seg_action.setEnabled(True)
         self.cancel_seg_action.setEnabled(False)
         self.export_action.setEnabled(True)
 
-        self._apply_view_mode(self.segmentation_panel.view_mode())
+        self._refresh_brush_panel()
+        self._refresh_drawing_preview()
+        self._refresh_edge_refinement_preview()
+        self._apply_view_mode(self.segmentation_panel.view_mode(), force=True)
         self._update_info_panel(document)
         self.status_size_label.setText(f"尺寸: {document.width}×{document.height}")
         self.status_coord_label.setText("X: -, Y: -")
@@ -2248,14 +2445,12 @@ class MainWindow(QMainWindow):
         ):
             self._brush_target_id = COMPOSITE_TARGET_ID
 
+        self._bump_mask_revision()
         self.segmentation_panel.set_running(False)
         self.run_seg_action.setEnabled(True)
         self.cancel_seg_action.setEnabled(False)
         self.segmentation_panel.set_result(result)
         self._refresh_instances_and_preview()
-        self._refresh_brush_panel()
-        self._refresh_drawing_preview()
-        self._refresh_edge_refinement_preview()
 
         review_suffix = "（需人工複核）" if result.needs_review else ""
         self.status_msg_label.setText(
@@ -2356,10 +2551,8 @@ class MainWindow(QMainWindow):
         )
         self._active_instance_id = new_inst.instance_id
         self.clear_prompts()
+        self._bump_mask_revision()
         self._refresh_instances_and_preview()
-        self._refresh_brush_panel()
-        self._refresh_drawing_preview()
-        self._refresh_edge_refinement_preview()
 
         self.status_msg_label.setText(f"已新增提示物件：{new_inst.name}")
         self.prompt_finished.emit(new_inst)
@@ -2473,6 +2666,54 @@ class MainWindow(QMainWindow):
         finally:
             self._syncing_interaction_mode = False
 
+    @staticmethod
+    def _union_crop_rect(a: CropRect | None, b: CropRect | None) -> CropRect | None:
+        if a is None:
+            return b
+        if b is None:
+            return a
+        x0 = min(a.x, b.x)
+        y0 = min(a.y, b.y)
+        x1 = max(a.x + a.width, b.x + b.width)
+        y1 = max(a.y + a.height, b.y + b.height)
+        return CropRect(x=x0, y=y0, width=x1 - x0, height=y1 - y0)
+
+    def _current_active_mask(self) -> Mask | None:
+        if self._composed_mask is not None:
+            return self._composed_mask
+        if self._segmentation_result is not None:
+            return self._segmentation_result.composite_mask
+        return None
+
+    def _current_refinement_key(self) -> RefinementKey | None:
+        if self._document is None:
+            return None
+        selected_ids = tuple(inst.instance_id for inst in self._instances if inst.selected)
+        return RefinementKey(
+            document_id=self._document.document_id,
+            document_version=self._document.version,
+            mask_revision=self._mask_revision,
+            edge_decontamination=self.segmentation_panel.edge_decontamination(),
+            edge_choke_px=self.segmentation_panel.edge_choke_px(),
+            alpha_cutoff=self.segmentation_panel.alpha_cutoff(),
+            defringe_strength=self.segmentation_panel.defringe_strength(),
+            multi_object_mode=self.object_list_panel.multi_object_mode(),
+            preserve_original_bg=self.object_list_panel.preserve_original_bg_on_remove(),
+            selected_ids=selected_ids,
+        )
+
+    def _invalidate_refined_cache(self, *, clear_canvas: bool = True) -> None:
+        self._refinement_coordinator.invalidate()
+        self._cached_refined_key = None
+        self._cached_refined_rgba = None
+        self._cached_refined_alpha = None
+        if clear_canvas and self.result_canvas._refined_rgba is not None:
+            self.result_canvas.set_refined_preview(None)
+
+    def _on_edge_refinement_changed(self) -> None:
+        self._refresh_edge_refinement_preview()
+        self._schedule_edge_refinement(immediate=False)
+
     def _refresh_edge_refinement_preview(self) -> None:
         decontam = self.segmentation_panel.edge_decontamination()
         choke = self.segmentation_panel.edge_choke_px()
@@ -2481,20 +2722,89 @@ class MainWindow(QMainWindow):
         self.canvas.set_edge_refinement_preview(decontam, choke, cutoff, strength)
         self.result_canvas.set_edge_refinement_preview(decontam, choke, cutoff, strength)
 
+    def _schedule_edge_refinement(self, *, immediate: bool = False) -> None:
+        self._refresh_edge_refinement_preview()
+        active_mask = self._current_active_mask()
+        if self._document is None or active_mask is None:
+            self._invalidate_refined_cache(clear_canvas=True)
+            return
+
+        key = self._current_refinement_key()
+        assert key is not None
+        if not key.is_filter_active():
+            self._invalidate_refined_cache(clear_canvas=True)
+            return
+
+        if self._cached_refined_key == key and self._cached_refined_rgba is not None:
+            if self.result_canvas._refined_rgba is not self._cached_refined_rgba:
+                self.result_canvas.set_refined_preview(self._cached_refined_rgba)
+            return
+
+        raw_alpha = np.minimum(
+            active_mask.data, self._document.original_alpha
+        ).astype(np.uint8, copy=True)
+        raw_alpha.flags.writeable = False
+        req = RefinementRequest(
+            key=key,
+            source_rgba=self._document.rgba,
+            raw_alpha=raw_alpha,
+        )
+        self._refinement_coordinator.schedule(req, immediate=immediate)
+
+    @Slot(object, object, object)
+    def _on_refinement_ready(
+        self,
+        key: RefinementKey,
+        refined_rgba: np.ndarray,
+        refined_alpha: np.ndarray,
+    ) -> None:
+        if self._document is None or self._live_stroke_mask is not None:
+            return
+        cur_key = self._current_refinement_key()
+        if cur_key is None or key != cur_key:
+            return
+        self._cached_refined_key = key
+        self._cached_refined_rgba = refined_rgba
+        self._cached_refined_alpha = refined_alpha
+        self.result_canvas.set_refined_preview(refined_rgba)
+
+    @Slot(object, object)
+    def _on_refinement_failed(self, key: RefinementKey, exc: object) -> None:
+        if self._document is None:
+            return
+        cur_key = self._current_refinement_key()
+        if cur_key is None or key != cur_key:
+            return
+        self._cached_refined_key = None
+        self.status_msg_label.setText(f"去白邊精確計算失敗：{exc}（已保留原始編輯資料）")
+
     def _refresh_drawing_preview(self) -> None:
         if self._document is None:
             self.canvas.set_drawing_overlay(None, True)
             self.result_canvas.set_drawing_overlay(None, True)
+            self._canvas_drawing_synced = True
+            self._result_canvas_drawing_synced = True
             self.drawing_panel.set_history_state(False, False, False)
             return
+
+        has_content = self._live_draw_layer is not None or self._drawing_layer.has_strokes
         overlay = (
             self._live_draw_layer
             if self._live_draw_layer is not None
-            else self._drawing_layer.get_layer_rgba()
+            else (self._drawing_layer.get_layer_rgba() if has_content else None)
         )
         visible = self.drawing_panel.is_layer_visible()
-        self.canvas.set_drawing_overlay(overlay, visible)
-        self.result_canvas.set_drawing_overlay(overlay, visible)
+        if not self.canvas.isHidden():
+            self.canvas.set_drawing_overlay(overlay, visible, has_content=has_content)
+            self._canvas_drawing_synced = True
+        else:
+            self._canvas_drawing_synced = False
+        if not self.result_canvas.isHidden():
+            self.result_canvas.set_drawing_overlay(overlay, visible, has_content=has_content)
+            self._result_canvas_drawing_synced = True
+        else:
+            self._result_canvas_drawing_synced = False
+
         self.drawing_panel.set_history_state(
             self._drawing_layer.can_undo,
             self._drawing_layer.can_redo,
@@ -2510,8 +2820,6 @@ class MainWindow(QMainWindow):
     def _on_brush_target_changed(self, target_id: str) -> None:
         self._brush_target_id = target_id or COMPOSITE_TARGET_ID
         self._refresh_brush_panel()
-        self._refresh_drawing_preview()
-        self._refresh_edge_refinement_preview()
 
     def _ensure_brush_target_in_history(self, target_id: str) -> str:
         if self._document is None:
@@ -2558,10 +2866,20 @@ class MainWindow(QMainWindow):
                 in_place=True,
             )
             self._live_draw_layer = updated
+            self._live_draw_dirty_rect = dirty
             if self.drawing_panel.is_layer_visible():
-                self.canvas.update_live_drawing_roi(updated, dirty)
-                self.result_canvas.update_live_drawing_roi(updated, dirty)
+                if not self.canvas.isHidden():
+                    self.canvas.update_live_drawing_roi(updated, dirty)
+                else:
+                    self._canvas_drawing_synced = False
+                if not self.result_canvas.isHidden():
+                    self.result_canvas.update_live_drawing_roi(updated, dirty)
+                else:
+                    self._result_canvas_drawing_synced = False
             return
+
+        # Invalidate any in-flight refinement worker so stale results cannot overwrite this stroke.
+        self._refinement_coordinator.invalidate()
 
         target_id = self._ensure_brush_target_in_history(self._brush_target_id)
         self._brush_target_id = target_id
@@ -2571,6 +2889,30 @@ class MainWindow(QMainWindow):
             BrushMode.RESTORE if mode_str == "brush_restore" else BrushMode.ERASE
         )
         self._live_stroke_mode = brush_mode
+
+        if target_id != COMPOSITE_TARGET_ID and self._instances:
+            selected_ids = tuple(inst.instance_id for inst in self._instances if inst.selected)
+            self._live_roi_cache = build_multi_object_roi_cache(
+                document=self._document,
+                instances=self._instances,
+                target_id=target_id,
+                mode=self.object_list_panel.multi_object_mode(),
+                selected_ids=selected_ids,
+                preserve_original_bg=self.object_list_panel.preserve_original_bg_on_remove(),
+            )
+            if self._composed_mask is not None:
+                self._live_composed_alpha = self._composed_mask.data.copy()
+            else:
+                self._live_composed_alpha = self._instance_service.compose_mask(
+                    document=self._document,
+                    instances=self._instances,
+                    mode=self._live_roi_cache.mode,
+                    selected_ids=selected_ids,
+                    preserve_original_bg=self._live_roi_cache.preserve_original_bg,
+                ).data.copy()
+        else:
+            self._live_roi_cache = None
+            self._live_composed_alpha = None
 
         updated, dirty = apply_brush_dab(
             base_alpha,
@@ -2583,6 +2925,7 @@ class MainWindow(QMainWindow):
             strength=self.brush_panel.brush_strength(),
         )
         self._live_stroke_mask = updated
+        self._live_stroke_dirty_rect = dirty
         self._apply_live_target_mask_preview(target_id, updated, dirty_rect=dirty)
 
     @Slot(float, float, float, float, str)
@@ -2604,9 +2947,18 @@ class MainWindow(QMainWindow):
                 in_place=True,
             )
             self._live_draw_layer = updated
+            self._live_draw_dirty_rect = self._union_crop_rect(
+                self._live_draw_dirty_rect, dirty
+            )
             if self.drawing_panel.is_layer_visible():
-                self.canvas.update_live_drawing_roi(updated, dirty)
-                self.result_canvas.update_live_drawing_roi(updated, dirty)
+                if not self.canvas.isHidden():
+                    self.canvas.update_live_drawing_roi(updated, dirty)
+                else:
+                    self._canvas_drawing_synced = False
+                if not self.result_canvas.isHidden():
+                    self.result_canvas.update_live_drawing_roi(updated, dirty)
+                else:
+                    self._result_canvas_drawing_synced = False
             return
         if self._live_stroke_mask is None:
             return
@@ -2627,6 +2979,9 @@ class MainWindow(QMainWindow):
             in_place=True,
         )
         self._live_stroke_mask = updated
+        self._live_stroke_dirty_rect = self._union_crop_rect(
+            self._live_stroke_dirty_rect, dirty
+        )
         self._apply_live_target_mask_preview(
             self._brush_target_id, updated, dirty_rect=dirty
         )
@@ -2636,17 +2991,42 @@ class MainWindow(QMainWindow):
         if self._document is None:
             return
         if mode_str in ("draw_pen", "draw_eraser"):
-            pts = tuple(points) if isinstance(points, (list, tuple)) else tuple(self._live_draw_points)
+            live_layer = self._live_draw_layer
+            dirty_rect = self._live_draw_dirty_rect
+            pts = (
+                tuple(points)
+                if isinstance(points, (list, tuple)) and points
+                else tuple(self._live_draw_points)
+            )
             self._live_draw_layer = None
+            self._live_draw_dirty_rect = None
             self._live_draw_points.clear()
-            if pts:
+
+            label = "繪畫橡皮擦" if mode_str == "draw_eraser" else "自由畫筆"
+            if live_layer is not None and dirty_rect is not None:
+                cmd = self._drawing_layer.commit_layer_rgba(
+                    live_layer, dirty_rect, label=label
+                )
+            elif pts:
                 style = self.drawing_panel.current_style()
                 cmd = self._drawing_layer.apply_stroke(
                     pts, style, eraser=(mode_str == "draw_eraser")
                 )
-                if cmd is not None:
-                    self._last_edit_domain = "drawing"
-            self._refresh_drawing_preview()
+                self._refresh_drawing_preview()
+            else:
+                cmd = None
+
+            if cmd is not None:
+                self._last_edit_domain = "drawing"
+                if self.canvas.isHidden():
+                    self._canvas_drawing_synced = False
+                if self.result_canvas.isHidden():
+                    self._result_canvas_drawing_synced = False
+            self.drawing_panel.set_history_state(
+                self._drawing_layer.can_undo,
+                self._drawing_layer.can_redo,
+                self._drawing_layer.has_strokes,
+            )
             return
 
         del points
@@ -2654,6 +3034,8 @@ class MainWindow(QMainWindow):
             return
         target_id = self._brush_target_id
         final_mask = self._live_stroke_mask
+        stroke_dirty = self._live_stroke_dirty_rect
+        live_comp = self._live_composed_alpha
         brush_mode = self._live_stroke_mode or (
             BrushMode.RESTORE if mode_str == "brush_restore" else BrushMode.ERASE
         )
@@ -2662,10 +3044,119 @@ class MainWindow(QMainWindow):
         self._live_stroke_mask = None
         self._live_stroke_before = None
         self._live_stroke_mode = None
+        self._live_stroke_dirty_rect = None
+        self._live_roi_cache = None
+        self._live_composed_alpha = None
 
-        self._last_edit_domain = "mask"
-        self._edit_history.record_mask_change(target_id, final_mask, label=label)
-        self._sync_state_from_edit_history(target_id)
+        cmd = self._edit_history.record_mask_change(
+            target_id, final_mask, label=label, dirty_rect=stroke_dirty
+        )
+        if cmd is not None:
+            self._last_edit_domain = "mask"
+            self._bump_mask_revision()
+            self._cached_refined_key = None
+
+            if target_id != COMPOSITE_TARGET_ID and self._instances:
+                prev_inst = next(
+                    (i for i in self._instances if i.instance_id == target_id), None
+                )
+                new_bbox = compute_bbox_from_alpha(final_mask)
+                erased_empty = new_bbox is None
+                bbox_changed = prev_inst is None or (
+                    new_bbox is not None and new_bbox != prev_inst.bbox
+                )
+                updated_instances = tuple(
+                    dataclasses.replace(
+                        inst,
+                        mask=Mask(data=final_mask, source=inst.source_model),
+                        bbox=new_bbox if new_bbox is not None else inst.bbox,
+                    )
+                    if inst.instance_id == target_id
+                    else inst
+                    for inst in self._instances
+                )
+                self._instances = detect_instance_overlaps(updated_instances)
+                if live_comp is not None:
+                    self._composed_mask = Mask(data=live_comp, source="manual_edit")
+                if erased_empty or bbox_changed:
+                    visible = self._instance_service.filter_and_sort(
+                        self._instances,
+                        min_area_px=self._filter_min_area,
+                        sort_by=self._sort_by,
+                    )
+                    self.object_list_panel.set_instances(
+                        self._document, visible, active_id=self._active_instance_id
+                    )
+                    self.canvas.set_highlight_instances(
+                        visible, active_id=self._active_instance_id
+                    )
+                    self.result_canvas.set_highlight_instances(
+                        visible, active_id=self._active_instance_id
+                    )
+                if erased_empty:
+                    self.status_msg_label.setText(f"提示：物件 {target_id} 遮罩已被完全擦除")
+                if self.object_list_panel.multi_object_mode() == MultiObjectOutputMode.REMOVE_SELECTED:
+                    selected_set = {inst.instance_id for inst in self._instances if inst.selected}
+                    rem_insts = [i for i in self._instances if i.instance_id in selected_set]
+                    ret_insts = [i for i in self._instances if i.instance_id not in selected_set]
+                    overlap_px = 0
+                    if rem_insts and ret_insts:
+                        rx0 = max(min(i.bbox.x for i in rem_insts), min(i.bbox.x for i in ret_insts))
+                        ry0 = max(min(i.bbox.y for i in rem_insts), min(i.bbox.y for i in ret_insts))
+                        rx1 = min(
+                            max(i.bbox.x + i.bbox.width for i in rem_insts),
+                            max(i.bbox.x + i.bbox.width for i in ret_insts),
+                        )
+                        ry1 = min(
+                            max(i.bbox.y + i.bbox.height for i in rem_insts),
+                            max(i.bbox.y + i.bbox.height for i in ret_insts),
+                        )
+                        if rx1 > rx0 and ry1 > ry0:
+                            rem_roi = np.zeros((ry1 - ry0, rx1 - rx0), dtype=bool)
+                            ret_roi = np.zeros((ry1 - ry0, rx1 - rx0), dtype=bool)
+                            for inst in rem_insts:
+                                rem_roi |= inst.mask.data[ry0:ry1, rx0:rx1] > 0
+                            for inst in ret_insts:
+                                ret_roi |= inst.mask.data[ry0:ry1, rx0:rx1] > 0
+                            overlap_px = int(np.count_nonzero(rem_roi & ret_roi))
+                    if overlap_px > 0:
+                        msg = (
+                            f"Protected {overlap_px} overlapping pixel(s) belonging to retained "
+                            "objects during REMOVE_SELECTED composition."
+                        )
+                        self.status_msg_label.setText(f"⚠ 重疊保護提示：{msg}")
+                        self.segmentation_panel.review_banner.setStyleSheet(
+                            "background-color: #fff3e0; border: 1.5px solid #ef6c00; "
+                            "color: #e65100; padding: 6px; border-radius: 4px; font-weight: bold;"
+                        )
+                        self.segmentation_panel.review_banner.setText(f"⚠ {msg}")
+                        self.segmentation_panel.review_banner.setVisible(True)
+            else:
+                self._composed_mask = Mask(data=final_mask, source="manual_edit")
+
+            self._refresh_brush_panel()
+            self._schedule_edge_refinement(immediate=False)
+        else:
+            self._refresh_brush_panel()
+
+    @Slot(str)
+    def _on_brush_stroke_cancelled(self, mode_str: str) -> None:
+        if self._document is None:
+            return
+        if mode_str in ("draw_pen", "draw_eraser"):
+            if self._live_draw_layer is not None:
+                self._live_draw_layer = None
+                self._live_draw_dirty_rect = None
+                self._live_draw_points.clear()
+                self._refresh_drawing_preview()
+            return
+        if self._live_stroke_mask is not None:
+            self._live_stroke_mask = None
+            self._live_stroke_before = None
+            self._live_stroke_mode = None
+            self._live_roi_cache = None
+            self._live_composed_alpha = None
+            self._sync_state_from_edit_history(self._brush_target_id)
 
     @Slot(int, int)
     def _on_magic_erase_clicked(self, px: int, py: int) -> None:
@@ -2685,27 +3176,38 @@ class MainWindow(QMainWindow):
             self.status_msg_label.setText("魔術橡皮擦：點擊位置已透明或無可清除區域")
             return
         self._last_edit_domain = "mask"
+        self._bump_mask_revision()
         self._edit_history.record_mask_change(target_id, updated, label="魔術橡皮擦")
         self._sync_state_from_edit_history(target_id)
         self.status_msg_label.setText(f"魔術橡皮擦已清除封閉區域 ({px}, {py})")
 
     def _build_current_composite_rgba(self) -> np.ndarray:
         assert self._document is not None
-        if self._composed_mask is not None:
-            base_alpha = self._composed_mask.data
-        elif self._segmentation_result is not None:
-            base_alpha = self._segmentation_result.composite_mask.data
+        cur_key = self._current_refinement_key()
+        if (
+            cur_key is not None
+            and cur_key == self._cached_refined_key
+            and self._cached_refined_rgba is not None
+        ):
+            refined = self._cached_refined_rgba
         else:
-            base_alpha = self._document.original_alpha
-        clamped = np.minimum(base_alpha, self._document.original_alpha).astype(np.uint8, copy=False)
-        refined, _ = apply_edge_refinement(
-            self._document.rgba,
-            clamped,
-            edge_decontamination=self.segmentation_panel.edge_decontamination(),
-            edge_choke_px=self.segmentation_panel.edge_choke_px(),
-            alpha_cutoff=self.segmentation_panel.alpha_cutoff(),
-            defringe_strength=self.segmentation_panel.defringe_strength(),
-        )
+            active_mask = self._current_active_mask()
+            base_alpha = (
+                active_mask.data
+                if active_mask is not None
+                else self._document.original_alpha
+            )
+            clamped = np.minimum(base_alpha, self._document.original_alpha).astype(
+                np.uint8, copy=False
+            )
+            refined, _ = apply_edge_refinement(
+                self._document.rgba,
+                clamped,
+                edge_decontamination=self.segmentation_panel.edge_decontamination(),
+                edge_choke_px=self.segmentation_panel.edge_choke_px(),
+                alpha_cutoff=self.segmentation_panel.alpha_cutoff(),
+                defringe_strength=self.segmentation_panel.defringe_strength(),
+            )
         return composite_rgba_over(refined, self._drawing_layer.get_layer_rgba())
 
     @Slot(int, int)
@@ -2763,11 +3265,36 @@ class MainWindow(QMainWindow):
     ) -> None:
         if self._document is None:
             return
+        vm = self.segmentation_panel.view_mode()
         if target_id == COMPOSITE_TARGET_ID or not self._instances:
             preview_mask = Mask(data=live_alpha, source="manual_edit_preview")
             self._composed_mask = preview_mask
-            if self.segmentation_panel.view_mode() == "result_only":
+            if vm in ("side_by_side", "result_only"):
                 self.result_canvas.update_live_mask_roi(preview_mask, dirty_rect)
+                return
+            if vm == "overlay":
+                self.canvas.update_live_overlay_roi(live_alpha, dirty_rect)
+                return
+        elif self._live_roi_cache is not None and self._live_composed_alpha is not None:
+            if dirty_rect is None or not self._live_roi_cache.target_affects_preview:
+                return
+            roi_alpha = compose_roi_alpha_from_cache(
+                self._live_roi_cache,
+                live_alpha,
+                self._document.original_alpha,
+                dirty_rect,
+            )
+            if roi_alpha is None:
+                return
+            x0, y0, x1, y1 = dirty_rect.as_box()
+            self._live_composed_alpha[y0:y1, x0:x1] = roi_alpha
+            preview_mask = Mask(data=self._live_composed_alpha, source="manual_edit_preview")
+            self._composed_mask = preview_mask
+            if vm in ("side_by_side", "result_only"):
+                self.result_canvas.update_live_mask_roi(preview_mask, dirty_rect)
+                return
+            if vm == "overlay":
+                self.canvas.update_live_overlay_roi(self._live_composed_alpha, dirty_rect)
                 return
         else:
             temp_instances = tuple(
@@ -2791,7 +3318,7 @@ class MainWindow(QMainWindow):
             )
             self._composed_mask = preview_mask
 
-        self._apply_view_mode(self.segmentation_panel.view_mode())
+        self._apply_view_mode(vm, force=True)
 
     def _sync_state_from_edit_history(self, target_id: str) -> None:
         if self._document is None:
@@ -2815,24 +3342,25 @@ class MainWindow(QMainWindow):
             self._refresh_instances_and_preview()
             if erased_empty:
                 self.status_msg_label.setText(f"提示：物件 {target_id} 遮罩已被完全擦除")
-        else:
-            if self._edit_history.has_target(
-                COMPOSITE_TARGET_ID
-            ) and self._edit_history.has_manual_edits(COMPOSITE_TARGET_ID):
-                self._composed_mask = Mask(
-                    data=self._edit_history.get_mask(COMPOSITE_TARGET_ID),
-                    source="manual_edit",
-                )
-                self._apply_view_mode(self.segmentation_panel.view_mode())
-            elif self._instances:
-                self._refresh_instances_and_preview()
-            else:
-                self._composed_mask = None
-                self._apply_view_mode(self.segmentation_panel.view_mode())
+            return
 
-        self._refresh_brush_panel()
-        self._refresh_drawing_preview()
-        self._refresh_edge_refinement_preview()
+        if self._edit_history.has_target(
+            COMPOSITE_TARGET_ID
+        ) and self._edit_history.has_manual_edits(COMPOSITE_TARGET_ID):
+            self._composed_mask = Mask(
+                data=self._edit_history.get_mask(COMPOSITE_TARGET_ID),
+                source="manual_edit",
+            )
+            self._apply_view_mode(self.segmentation_panel.view_mode(), force=True)
+            self._refresh_brush_panel()
+            self._schedule_edge_refinement(immediate=False)
+        elif self._instances:
+            self._refresh_instances_and_preview()
+        else:
+            self._composed_mask = None
+            self._apply_view_mode(self.segmentation_panel.view_mode(), force=True)
+            self._refresh_brush_panel()
+            self._schedule_edge_refinement(immediate=False)
 
     def _refresh_brush_panel(self) -> None:
         if (
@@ -2905,6 +3433,7 @@ class MainWindow(QMainWindow):
         self._instances = self._instance_service.set_selection(
             self._instances, final_selected
         )
+        self._bump_mask_revision()
         self._refresh_instances_and_preview()
 
     @Slot(int, str)
@@ -2916,11 +3445,13 @@ class MainWindow(QMainWindow):
     @Slot()
     def _on_select_all(self) -> None:
         self._instances = self._instance_service.select_all(self._instances)
+        self._bump_mask_revision()
         self._refresh_instances_and_preview()
 
     @Slot()
     def _on_deselect_all(self) -> None:
         self._instances = self._instance_service.deselect_all(self._instances)
+        self._bump_mask_revision()
         self._refresh_instances_and_preview()
 
     @Slot(str, str)
@@ -2949,6 +3480,7 @@ class MainWindow(QMainWindow):
         self._active_instance_id = (
             self._instances[0].instance_id if self._instances else None
         )
+        self._bump_mask_revision()
         self._refresh_instances_and_preview()
 
     @Slot()
@@ -2974,6 +3506,7 @@ class MainWindow(QMainWindow):
             inst.instance_id == self._active_instance_id for inst in self._instances
         ):
             self._active_instance_id = self._instances[0].instance_id
+        self._bump_mask_revision()
         self._refresh_instances_and_preview()
 
     @Slot()
@@ -2990,6 +3523,12 @@ class MainWindow(QMainWindow):
             self._active_instance_id = (
                 self._instances[0].instance_id if self._instances else None
             )
+        self._bump_mask_revision()
+        self._refresh_instances_and_preview()
+
+    @Slot()
+    def _on_output_options_changed(self) -> None:
+        self._bump_mask_revision()
         self._refresh_instances_and_preview()
 
     def _refresh_instances_and_preview(self) -> None:
@@ -3038,10 +3577,9 @@ class MainWindow(QMainWindow):
         else:
             self._composed_mask = None
 
-        self._apply_view_mode(self.segmentation_panel.view_mode())
+        self._apply_view_mode(self.segmentation_panel.view_mode(), force=True)
         self._refresh_brush_panel()
-        self._refresh_drawing_preview()
-        self._refresh_edge_refinement_preview()
+        self._schedule_edge_refinement(immediate=False)
 
         if overlap_warnings:
             msgs = "; ".join(w.message for w in overlap_warnings)
@@ -3059,7 +3597,7 @@ class MainWindow(QMainWindow):
             self.segmentation_panel.review_banner.setVisible(False)
 
     @Slot(str)
-    def _apply_view_mode(self, view_mode: str) -> None:
+    def _apply_view_mode(self, view_mode: str, *, force: bool = False) -> None:
         result = self._segmentation_result
         mask = (
             self._composed_mask
@@ -3067,34 +3605,61 @@ class MainWindow(QMainWindow):
             else (result.composite_mask if result is not None else None)
         )
 
+        # Ensure stale refined preview from an earlier revision is not carried forward.
+        cur_key = self._current_refinement_key()
+        if (
+            cur_key is None
+            or not cur_key.is_filter_active()
+            or self._cached_refined_key != cur_key
+        ):
+            self.result_canvas._refined_rgba = None
+        elif self._cached_refined_rgba is not None:
+            self.result_canvas._refined_rgba = self._cached_refined_rgba
+
         if view_mode == "side_by_side":
             self.canvas.setVisible(True)
             self.result_canvas.setVisible(True)
-            self.canvas.set_result_mask(None)
-            self.canvas.set_overlay_mask(None)
-            self.result_canvas.set_result_mask(mask)
-            self.result_canvas.set_overlay_mask(None)
+            if force or self.canvas._result_mask is not None:
+                if self.canvas._result_mask is not None:
+                    self.canvas.set_result_mask(None)
+            if self.canvas._overlay_image is not None:
+                self.canvas.set_overlay_mask(None)
+            if force or self.result_canvas._result_mask is not mask:
+                self.result_canvas.set_result_mask(mask)
+            if self.result_canvas._overlay_image is not None:
+                self.result_canvas.set_overlay_mask(None)
         elif view_mode == "result_only":
             self.canvas.setVisible(False)
             self.result_canvas.setVisible(True)
-            self.result_canvas.set_result_mask(mask)
-            self.result_canvas.set_overlay_mask(None)
+            if force or self.result_canvas._result_mask is not mask:
+                self.result_canvas.set_result_mask(mask)
+            if self.result_canvas._overlay_image is not None:
+                self.result_canvas.set_overlay_mask(None)
         elif view_mode == "overlay":
             self.canvas.setVisible(True)
             self.result_canvas.setVisible(False)
-            self.canvas.set_result_mask(None)
+            if self.canvas._result_mask is not None:
+                self.canvas.set_result_mask(None)
             overlay_arr = (mask.data > 0).astype(np.uint8) if mask is not None else None
             self.canvas.set_overlay_mask(overlay_arr, color=(230, 50, 180, 120))
         elif view_mode == "disagreement":
             self.canvas.setVisible(True)
             self.result_canvas.setVisible(False)
-            self.canvas.set_result_mask(None)
+            if self.canvas._result_mask is not None:
+                self.canvas.set_result_mask(None)
             disagree = None
             if result is not None:
                 disagree = result.debug_masks.get("disagreement")
                 if disagree is None:
                     disagree = result.debug_masks.get("model_disagreement")
             self.canvas.set_overlay_mask(disagree, color=(255, 140, 0, 160))
+
+        # Lazily sync independent drawing QImage on newly visible canvases.
+        if self._document is not None and (
+            (not self.canvas.isHidden() and not self._canvas_drawing_synced)
+            or (not self.result_canvas.isHidden() and not self._result_canvas_drawing_synced)
+        ):
+            self._refresh_drawing_preview()
 
     @Slot(int)
     def _on_bg_combo_changed(self, index: int) -> None:
@@ -3199,6 +3764,7 @@ class MainWindow(QMainWindow):
             self._active_workers.remove(pair)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._refinement_coordinator.shutdown()
         if self._active_seg_token is not None:
             self._active_seg_token.cancel()
         if self._active_prompt_token is not None:
