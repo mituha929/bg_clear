@@ -2550,14 +2550,17 @@ class MainWindow(QMainWindow):
             self.result_canvas.set_brush_preview_radius(style.radius)
             self._live_draw_points = [(ix, iy)]
             base_layer = self._drawing_layer.get_layer_rgba()
-            updated, _ = apply_draw_stroke(
+            updated, dirty = apply_draw_stroke(
                 base_layer,
                 [(ix, iy)],
                 style,
                 eraser=(mode_str == "draw_eraser"),
+                in_place=True,
             )
             self._live_draw_layer = updated
-            self._refresh_drawing_preview()
+            if self.drawing_panel.is_layer_visible():
+                self.canvas.update_live_drawing_roi(updated, dirty)
+                self.result_canvas.update_live_drawing_roi(updated, dirty)
             return
 
         target_id = self._ensure_brush_target_in_history(self._brush_target_id)
@@ -2569,7 +2572,7 @@ class MainWindow(QMainWindow):
         )
         self._live_stroke_mode = brush_mode
 
-        updated, _dirty = apply_brush_dab(
+        updated, dirty = apply_brush_dab(
             base_alpha,
             self._document.original_alpha,
             ix,
@@ -2580,7 +2583,7 @@ class MainWindow(QMainWindow):
             strength=self.brush_panel.brush_strength(),
         )
         self._live_stroke_mask = updated
-        self._apply_live_target_mask_preview(target_id, updated)
+        self._apply_live_target_mask_preview(target_id, updated, dirty_rect=dirty)
 
     @Slot(float, float, float, float, str)
     def _on_brush_stroke_moved(
@@ -2593,14 +2596,17 @@ class MainWindow(QMainWindow):
                 return
             style = self.drawing_panel.current_style()
             self._live_draw_points.append((ix, iy))
-            updated, _ = apply_draw_stroke(
+            updated, dirty = apply_draw_stroke(
                 self._live_draw_layer,
                 [(prev_ix, prev_iy), (ix, iy)],
                 style,
                 eraser=(mode_str == "draw_eraser"),
+                in_place=True,
             )
             self._live_draw_layer = updated
-            self._refresh_drawing_preview()
+            if self.drawing_panel.is_layer_visible():
+                self.canvas.update_live_drawing_roi(updated, dirty)
+                self.result_canvas.update_live_drawing_roi(updated, dirty)
             return
         if self._live_stroke_mask is None:
             return
@@ -2614,13 +2620,16 @@ class MainWindow(QMainWindow):
             hardness=self.brush_panel.brush_hardness(),
             strength=self.brush_panel.brush_strength(),
         )
-        updated, _dirty = apply_brush_stroke(
+        updated, dirty = apply_brush_stroke(
             self._live_stroke_mask,
             self._document.original_alpha,
             stroke,
+            in_place=True,
         )
         self._live_stroke_mask = updated
-        self._apply_live_target_mask_preview(self._brush_target_id, updated)
+        self._apply_live_target_mask_preview(
+            self._brush_target_id, updated, dirty_rect=dirty
+        )
 
     @Slot(object, str)
     def _on_brush_stroke_finished(self, points: object, mode_str: str) -> None:
@@ -2747,12 +2756,19 @@ class MainWindow(QMainWindow):
             self.status_msg_label.setText(f"已繪製{tool.value}")
 
     def _apply_live_target_mask_preview(
-        self, target_id: str, live_alpha: np.ndarray
+        self,
+        target_id: str,
+        live_alpha: np.ndarray,
+        dirty_rect: CropRect | None = None,
     ) -> None:
         if self._document is None:
             return
         if target_id == COMPOSITE_TARGET_ID or not self._instances:
             preview_mask = Mask(data=live_alpha, source="manual_edit_preview")
+            self._composed_mask = preview_mask
+            if self.segmentation_panel.view_mode() == "result_only":
+                self.result_canvas.update_live_mask_roi(preview_mask, dirty_rect)
+                return
         else:
             temp_instances = tuple(
                 dataclasses.replace(
@@ -2773,8 +2789,8 @@ class MainWindow(QMainWindow):
                 selected_ids=selected_ids,
                 preserve_original_bg=self.object_list_panel.preserve_original_bg_on_remove(),
             )
+            self._composed_mask = preview_mask
 
-        self._composed_mask = preview_mask
         self._apply_view_mode(self.segmentation_panel.view_mode())
 
     def _sync_state_from_edit_history(self, target_id: str) -> None:

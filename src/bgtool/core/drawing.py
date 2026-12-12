@@ -140,6 +140,7 @@ def apply_draw_stroke(
     style: DrawingStyle,
     *,
     eraser: bool = False,
+    in_place: bool = False,
 ) -> tuple[np.ndarray, CropRect | None]:
     """Render a continuous anti-aliased stroke (supporting radius down to 0.5 px) onto `layer_rgba`."""
     _validate_rgba_layer(layer_rgba)
@@ -222,9 +223,9 @@ def apply_draw_stroke(
 
     dirty = _compute_dirty_rect(cur_roi, new_roi)
     if dirty is None:
-        return layer_rgba.copy(), None
+        return (layer_rgba if in_place else layer_rgba.copy()), None
 
-    out = layer_rgba.copy()
+    out = layer_rgba if in_place else layer_rgba.copy()
     out[y0:y1, x0:x1] = new_roi
     return out, CropRect(
         x=x0 + dirty.x, y=y0 + dirty.y, width=dirty.width, height=dirty.height

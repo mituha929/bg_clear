@@ -432,6 +432,15 @@ class ImageCanvas(QWidget):
         # Display buffer only: NEVER used for export.
         if self._result_mask is None:
             rgba = np.ascontiguousarray(self._document.rgba)
+        elif (
+            self._edge_decontamination == EdgeDecontaminationMode.OFF
+            and self._edge_choke_px <= 0.0
+            and self._alpha_cutoff <= 0
+        ):
+            rgba = np.array(self._document.rgba, dtype=np.uint8, copy=True)
+            rgba[:, :, 3] = np.minimum(
+                self._result_mask.data, self._document.original_alpha
+            )
         else:
             clamped_alpha = np.minimum(
                 self._result_mask.data, self._document.original_alpha
@@ -449,6 +458,7 @@ class ImageCanvas(QWidget):
             self._drawing_overlay_visible
             and self._drawing_overlay_rgba is not None
             and self._drawing_overlay_rgba.shape == rgba.shape
+            and np.any(self._drawing_overlay_rgba[:, :, 3] > 0)
         ):
             rgba = composite_rgba_over(rgba, self._drawing_overlay_rgba)
 
@@ -459,6 +469,71 @@ class ImageCanvas(QWidget):
             self._document.width * 4,
             QImage.Format.Format_RGBA8888,
         ).copy()
+
+    def _display_image_view(self) -> np.ndarray | None:
+        if self._display_image is None or self._document is None:
+            return None
+        h = self._document.height
+        w = self._document.width
+        bpl = self._display_image.bytesPerLine()
+        buf = np.frombuffer(self._display_image.bits(), dtype=np.uint8, count=h * bpl)
+        return buf.reshape((h, bpl))[:, : w * 4].reshape((h, w, 4))
+
+    def update_live_mask_roi(self, mask: Mask, dirty_rect: CropRect | None) -> None:
+        """Fast partial-ROI update during live brush drag (avoids full-image copies/filters)."""
+        self._result_mask = mask
+        if self._document is None:
+            return
+        if dirty_rect is None:
+            self.update()
+            return
+        view = self._display_image_view()
+        if view is None:
+            self._rebuild_display_image()
+            self.update()
+            return
+
+        x0, y0, x1, y1 = dirty_rect.as_box()
+        roi_rgba = np.array(self._document.rgba[y0:y1, x0:x1], dtype=np.uint8, copy=True)
+        roi_rgba[:, :, 3] = np.minimum(
+            mask.data[y0:y1, x0:x1], self._document.original_alpha[y0:y1, x0:x1]
+        )
+        if (
+            self._drawing_overlay_visible
+            and self._drawing_overlay_rgba is not None
+            and self._drawing_overlay_rgba.shape == self._document.rgba.shape
+        ):
+            roi_overlay = self._drawing_overlay_rgba[y0:y1, x0:x1]
+            if np.any(roi_overlay[:, :, 3] > 0):
+                roi_rgba = composite_rgba_over(roi_rgba, roi_overlay)
+        view[y0:y1, x0:x1] = roi_rgba
+        self.update()
+
+    def update_live_drawing_roi(
+        self, overlay_rgba: np.ndarray, dirty_rect: CropRect | None
+    ) -> None:
+        """Fast partial-ROI update during live drawing stroke drag."""
+        self._drawing_overlay_rgba = overlay_rgba
+        if self._document is None or not self._drawing_overlay_visible:
+            return
+        if dirty_rect is None:
+            self.update()
+            return
+        view = self._display_image_view()
+        if view is None:
+            self._rebuild_display_image()
+            self.update()
+            return
+
+        x0, y0, x1, y1 = dirty_rect.as_box()
+        roi_base = np.array(self._document.rgba[y0:y1, x0:x1], dtype=np.uint8, copy=True)
+        if self._result_mask is not None:
+            roi_base[:, :, 3] = np.minimum(
+                self._result_mask.data[y0:y1, x0:x1],
+                self._document.original_alpha[y0:y1, x0:x1],
+            )
+        view[y0:y1, x0:x1] = composite_rgba_over(roi_base, overlay_rgba[y0:y1, x0:x1])
+        self.update()
 
     def set_preview_background(
         self, background: PreviewBackground, custom_color: QColor | None = None

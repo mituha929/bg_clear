@@ -101,6 +101,8 @@ def apply_brush_stroke(
     alpha: np.ndarray,
     original_alpha: np.ndarray,
     stroke: BrushStroke,
+    *,
+    in_place: bool = False,
 ) -> tuple[np.ndarray, CropRect | None]:
     """Apply `stroke` to a copy of `alpha`, clamped by `original_alpha`, returning `(out, dirty_rect)`."""
     if not isinstance(alpha, np.ndarray) or alpha.ndim != 2 or alpha.dtype != np.uint8:
@@ -205,7 +207,7 @@ def apply_brush_stroke(
 
     diff_y, diff_x = np.where(new_roi != cur_roi)
     if diff_y.size == 0:
-        return alpha.copy(), None
+        return (alpha if in_place else alpha.copy()), None
 
     dirty_rect = CropRect(
         x=x0 + int(diff_x.min()),
@@ -213,7 +215,7 @@ def apply_brush_stroke(
         width=int(diff_x.max() - diff_x.min() + 1),
         height=int(diff_y.max() - diff_y.min() + 1),
     )
-    out = alpha.copy()
+    out = alpha if in_place else alpha.copy()
     out[y0:y1, x0:x1] = new_roi
     return out, dirty_rect
 
